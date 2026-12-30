@@ -1,6 +1,6 @@
 import type { HttpClient, HttpClientResponse } from '@effect/platform';
 import { HttpClientRequest } from '@effect/platform';
-import { Clock, Data, Effect, Either, Exit } from 'effect';
+import { Clock, Data, Effect, Either, Exit, Option, Schema } from 'effect';
 import { bounded } from '../bounded.ts';
 import { Policy } from '../policy.ts';
 import { type QueuedJob, WorkQueue } from '../queue/work-queue.ts';
@@ -717,6 +717,16 @@ const settlementOf = (
   return { state: 'landed', receipt: receiptOf(answer.right) } as const;
 };
 
+const postedMessage = Schema.decodeUnknownOption(
+  Schema.Struct({
+    id: Schema.Number,
+    html_url: Schema.String,
+    body: Schema.String,
+    created_at: Schema.optional(Schema.String),
+    submitted_at: Schema.optional(Schema.NullOr(Schema.String)),
+    updated_at: Schema.optional(Schema.String),
+  }),
+);
 const boundedJson = (value: unknown): unknown => {
   const encoded = Buffer.from(
     JSON.stringify(value, (_key, item) =>
@@ -1024,6 +1034,49 @@ export class CapabilityBroker extends Effect.Service<CapabilityBroker>()('Capabi
           }
           if (answer === undefined) return {};
           if (Either.isLeft(answer)) return yield* Effect.fail(answer.left);
+          if (
+            request.name === 'create_comment' ||
+            request.name === 'reply_review_comment' ||
+            request.name === 'create_review' ||
+            request.name === 'submit_review'
+          ) {
+            const posted = postedMessage(answer.right);
+            if (Option.isSome(posted)) {
+              const p = posted.value,
+                number = Number(request.input.number);
+              const revision = p.submitted_at ?? p.updated_at ?? p.created_at;
+              let ref: import('../work-item.ts').ContextRef = {
+                kind: 'review',
+                id: p.id,
+                number,
+              };
+
+              if (request.name === 'create_comment') ref = { kind: 'issue_comment', id: p.id };
+              if (request.name === 'reply_review_comment')
+                ref = { kind: 'review_comment', id: p.id };
+              if (revision && (ref.kind !== 'review' || p.submitted_at))
+                yield* queue
+                  .rememberMessages(
+                    expectedRepository,
+                    number,
+                    [
+                      {
+                        source: ref,
+                        url: p.html_url,
+                        poster: auditIdentity.actor,
+                        revision,
+                        text: p.body,
+                        clipped: false,
+                        observedAt: yield* Clock.currentTimeMillis,
+                      },
+                    ],
+                    request.jobId,
+                  )
+                  .pipe(
+                    Effect.catchAll(() => Effect.logWarning('Could not retain posted message')),
+                  );
+            }
+          }
           const payload = boundedJson(answer.right);
           if (isGraphqlMutation(request.name)) {
             const refusal = graphqlRefusal(payload);

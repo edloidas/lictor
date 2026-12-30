@@ -425,9 +425,7 @@ describe('qualifyNotification', () => {
       expect(qualified(result.exit).work).toBeUndefined();
     });
 
-    // While live, an edit by an untrusted participant continues the work the
-    // same way a fresh reply from them would.
-    it('lets an untrusted editor continue live work', async () => {
+    it('rejects live work from an untrusted editor', async () => {
       const result = await run(
         qualifyWith({
           deliveryId: 'delivery',
@@ -443,8 +441,7 @@ describe('qualifyNotification', () => {
       );
 
       const work = qualified(result.exit).work;
-      expect(work?.sender).toBe('stranger');
-      expect(work?.reasons).toEqual(['continued']);
+      expect(work).toBeUndefined();
     });
 
     // GraphQL reports no editor for some historical edits. Falling back to the
@@ -1683,9 +1680,7 @@ describe('qualifyNotification', () => {
     expect(work?.context).toEqual({ kind: 'issue_comment', id: 99 });
   });
 
-  // The whole point of liveness: a reply this policy does not trust keeps the
-  // work going inside the armed window, at continuation strength.
-  it('continues live work from an untrusted non-mentioning reply', async () => {
+  it.each(['stranger', 'friend'])('checks live reply trust for %s', async (login) => {
     const result = await run(
       qualifyWith({
         deliveryId: 'delivery',
@@ -1695,23 +1690,96 @@ describe('qualifyNotification', () => {
         live: true,
       }),
       issueRoutes(issue(), [
-        comment({ id: 200, user: { login: 'stranger' }, body: 'the fix goes in src/x.ts' }),
+        comment({ id: 200, user: { login }, body: 'the fix goes in src/x.ts' }),
       ]),
     );
 
     const work = qualified(result.exit).work;
-    expect(work?.sender).toBe('stranger');
+    if (login === 'stranger') {
+      expect(work).toBeUndefined();
+      return;
+    }
+    expect(work?.sender).toBe(login);
     expect(work?.reasons).toEqual(['continued']);
     expect(work?.continuation).toBe(true);
     expect(work?.context).toEqual({ kind: 'issue_comment', id: 200 });
   });
 
-  // A job parked on its own question is waiting for one reply in particular.
-  // Recognising it here is what lets the delivery worker resume that row before
-  // the notification cursor moves past the comment.
+  it.each(['assign', 'review_requested'] as const)(
+    'filters disabled timeline trigger %s',
+    async (reason) => {
+      const entry =
+        reason === 'assign'
+          ? event()
+          : event({
+              event: 'review_requested',
+              review_requester: { login: 'friend' },
+              requested_reviewer: { login: 'adiutriel' },
+              assignee: null,
+            });
+      const result = await run(
+        qualifyWith({
+          deliveryId: 'delivery',
+          thread: thread({ reason }),
+          policy: {
+            ...policy,
+            routingFor: () => ({
+              assignment: reason !== 'assign',
+              review: reason !== 'review_requested',
+            }),
+          },
+          cursorMs: undefined,
+        }),
+        eventsRoute([entry]),
+      );
+      expect(qualified(result.exit).work).toBeUndefined();
+    },
+  );
+  it.each(['@adiutriel fix', 'please fix'])(
+    'does not execute disabled triggers on a live thread: %s',
+    async (body) => {
+      const result = await run(
+        qualifyWith({
+          deliveryId: 'delivery',
+          thread: thread(),
+          policy: { ...policy, routingFor: () => ({ mention: false, reply: body.includes('@') }) },
+          cursorMs: undefined,
+          live: true,
+        }),
+        issueRoutes(issue(), [comment({ body, user: { login: 'friend' } })]),
+      );
+      expect(qualified(result.exit).work).toBeUndefined();
+    },
+  );
   const asked = { id: 'question-1', askedAt: Date.parse('2026-08-21T09:00:00Z') };
 
   it('reads an authorized reply as the answer to the parked question', async () => {
+    const result = await run(
+      qualifyWith({
+        deliveryId: 'delivery',
+        thread: thread(),
+        policy,
+        cursorMs: undefined,
+        live: true,
+        question: { ...asked, answerers: ['friend'] },
+      }),
+      issueRoutes(issue(), [
+        comment({ id: 200, user: { login: 'friend' }, body: 'use the release branch' }),
+      ]),
+    );
+
+    const qualification = qualified(result.exit);
+    expect(qualification.answer).toEqual({
+      questionId: 'question-1',
+      url: 'https://github.com/edloidas/sandbox/issues/7#issuecomment-99',
+      author: 'friend',
+    });
+    // Consumed. The same reply must not also become a continuation job doing
+    // the work the parked one is already mid-way through.
+    expect(qualification.work).toBeUndefined();
+  });
+
+  it('rejects a previously authorized answerer after trust is revoked', async () => {
     const result = await run(
       qualifyWith({
         deliveryId: 'delivery',
@@ -1727,36 +1795,9 @@ describe('qualifyNotification', () => {
     );
 
     const qualification = qualified(result.exit);
-    expect(qualification.answer).toEqual({
-      questionId: 'question-1',
-      url: 'https://github.com/edloidas/sandbox/issues/7#issuecomment-99',
-      author: 'stranger',
-    });
-    // Consumed. The same reply must not also become a continuation job doing
-    // the work the parked one is already mid-way through.
-    expect(qualification.work).toBeUndefined();
-  });
-
-  it('leaves a reply from someone the question did not ask as ordinary context', async () => {
-    const result = await run(
-      qualifyWith({
-        deliveryId: 'delivery',
-        thread: thread(),
-        policy,
-        cursorMs: undefined,
-        live: true,
-        question: { ...asked, answerers: ['someone-else'] },
-      }),
-      issueRoutes(issue(), [
-        comment({ id: 200, user: { login: 'stranger' }, body: 'use the release branch' }),
-      ]),
-    );
-
-    const qualification = qualified(result.exit);
     expect(qualification.answer).toBeUndefined();
-    // Exactly what it would have been with no question parked at all.
-    expect(qualification.work?.reasons).toEqual(['continued']);
-    expect(qualification.work?.sender).toBe('stranger');
+
+    expect(qualification.work).toBeUndefined();
   });
 
   // The boundary, not just the direction: a reply written in the same
@@ -1772,16 +1813,16 @@ describe('qualifyNotification', () => {
         policy,
         cursorMs: undefined,
         live: true,
-        question: { ...asked, askedAt: Date.parse(askedAt), answerers: ['stranger'] },
+        question: { ...asked, askedAt: Date.parse(askedAt), answerers: ['friend'] },
       }),
       issueRoutes(issue(), [
-        comment({ id: 200, user: { login: 'stranger' }, body: 'use the release branch' }),
+        comment({ id: 200, user: { login: 'friend' }, body: 'use the release branch' }),
       ]),
     );
 
     const qualification = qualified(result.exit);
     expect(qualification.answer).toBeUndefined();
-    expect(qualification.work?.reasons).toEqual(['continued']);
+    expect(qualification.work).toBeUndefined();
   });
 
   // The replay case. Resuming the job and finishing the delivery are two
@@ -1868,20 +1909,20 @@ describe('qualifyNotification', () => {
         policy,
         cursorMs: undefined,
         live: true,
-        question: { ...asked, answerers: ['stranger'] },
+        question: { ...asked, answerers: ['friend'] },
       }),
       issueRoutes(issue(), [
         comment({
           id: 200,
           html_url: 'https://github.com/edloidas/sandbox/issues/7#issuecomment-200',
-          user: { login: 'stranger' },
+          user: { login: 'friend' },
           body: 'wait, let me check',
           updated_at: '2026-08-21T09:30:00Z',
         }),
         comment({
           id: 201,
           html_url: 'https://github.com/edloidas/sandbox/issues/7#issuecomment-201',
-          user: { login: 'stranger' },
+          user: { login: 'friend' },
           body: 'use the release branch',
           updated_at: '2026-08-21T10:00:00Z',
         }),

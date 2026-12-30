@@ -57,6 +57,21 @@ type PollOutcome = {
 export class NotificationPoller extends Effect.Service<NotificationPoller>()('NotificationPoller', {
   effect: Effect.gen(function* () {
     const config = yield* LictorConfig;
+    const scope = config.sandboxSubjects?.join(',');
+    const allowed = new Set(config.sandboxSubjects);
+    const accepts = (thread: NotificationThread) => {
+      if (scope === undefined) return true;
+      const repo = thread.repository.full_name.toLowerCase();
+      const url = thread.subject.url.toLowerCase();
+      const number = url.split('/').at(-1);
+      if (!allowed.has(`${repo}#${number}`) || !/^\d+$/.test(thread.id)) return false;
+      const base = `https://api.github.com/repos/${repo}`;
+      const pull = thread.subject.type === 'PullRequest';
+      return (
+        ((pull || thread.subject.type === 'Issue') && url === `${base}/issues/${number}`) ||
+        (pull && url === `${base}/pulls/${number}`)
+      );
+    };
     const github = yield* GitHubClient;
     const queue = yield* WorkQueue;
     const policy = yield* Policy;
@@ -119,7 +134,9 @@ export class NotificationPoller extends Effect.Service<NotificationPoller>()('No
         return { waitMs: floor, stored: 0, deferred: true };
       }
 
-      const lastModified = yield* queue.pollerCursor;
+      const lastModified = yield* scope === undefined
+        ? queue.pollerCursor
+        : queue.sandboxCursor(scope);
       const client = yield* github.authenticated;
 
       const threads = new Map<string, NotificationThread>();
@@ -205,7 +222,8 @@ export class NotificationPoller extends Effect.Service<NotificationPoller>()('No
       let stored = 0;
       let deferred = truncated;
       for (const thread of threads.values()) {
-        // Every thread is stored, reasons this phase ignores included: `reason`
+        if (!accepts(thread)) continue;
+        // Store every in-scope thread regardless of reason. The reason
         // describes the thread, not the activity that landed (an exclusion list),
         // so filtering here could mark read with nothing durable behind it.
         if (room <= 0) {
@@ -232,7 +250,8 @@ export class NotificationPoller extends Effect.Service<NotificationPoller>()('No
       // ! Only a sweep that consumed everything it saw may advance the cursor:
       // ! advancing early 304s away the threads we deliberately left unread.
       if (!deferred && nextLastModified !== undefined) {
-        yield* queue.setPollerCursor(nextLastModified);
+        if (scope === undefined) yield* queue.setPollerCursor(nextLastModified);
+        else yield* queue.setSandboxCursor(scope, nextLastModified);
       }
 
       if (stored > 0) {
@@ -258,7 +277,7 @@ export class NotificationPoller extends Effect.Service<NotificationPoller>()('No
      * Shares this loop's credential, so a sweep's 401 suspends this pass too.
      */
     const acceptInvitations = Effect.gen(function* () {
-      if (config.autoAcceptInviters.length === 0) return;
+      if (scope !== undefined || config.autoAcceptInviters.length === 0) return;
       if (yield* health.isRejected) return;
 
       const client = yield* github.authenticated;

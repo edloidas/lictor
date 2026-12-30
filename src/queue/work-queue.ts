@@ -16,7 +16,14 @@ import {
 import { type IntakeDecision, IntakeDecisionSchema } from '../intake-decision.ts';
 import { NotificationThread, subjectRef } from '../notifications/thread.ts';
 import { processAlive } from '../process-liveness.ts';
-import { type ContextRef, ContextRefSchema, type WorkItem, WorkItemSchema } from '../work-item.ts';
+import {
+  type ContextRef,
+  ContextRefSchema,
+  Reactions,
+  type WorkItem,
+  WorkItemSchema,
+} from '../work-item.ts';
+import { expire, type HistoryFilter, historySchema, remember, search } from './history.ts';
 
 const WORKER_LEASE_MS = 60_000;
 const DAEMON_LEASE_MS = 30_000;
@@ -118,6 +125,7 @@ export type OutcomeDelivery = {
 };
 
 export type OutboxMessage = {
+  readonly reactions?: Reactions;
   readonly id: number;
   readonly messageId: string;
   readonly jobId: number;
@@ -413,6 +421,7 @@ type DetailedJobRow = JobRow & {
 };
 
 type OutboxRow = {
+  readonly reactions?: string | null;
   readonly id: number;
   readonly messageId: string;
   readonly jobId: number;
@@ -446,8 +455,12 @@ const decodeContext = (stored: string | null): ContextRef | undefined => {
 
 const decodeOutbox = (row: OutboxRow): OutboxMessage => {
   const context = decodeContext(row.context);
+  const reactions = row.reactions
+    ? Schema.decodeUnknownSync(Schema.parseJson(Reactions))(row.reactions)
+    : undefined;
   return {
     id: row.id,
+    ...(reactions ? { reactions } : {}),
     messageId: row.messageId,
     jobId: row.jobId,
     attempt: row.attempt,
@@ -761,7 +774,11 @@ const migrate = (database: Database) => {
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         last_modified TEXT
       );
-      -- How long a subject stays open to replies from untrusted participants.
+      CREATE TABLE IF NOT EXISTS sandbox_pollers (
+        scope TEXT PRIMARY KEY,
+        last_modified TEXT NOT NULL
+      );
+      -- How long a subject stays open to replies from trusted participants.
       -- Armed when a trusted sender's interaction produces a job; expired rows
       -- are swept by maintenance.
       CREATE TABLE IF NOT EXISTS thread_liveness (
@@ -880,6 +897,13 @@ const openDatabase = (path: string) =>
       if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       const database = new Database(path, { create: true, strict: true });
       migrate(database);
+      database.exec(historySchema);
+      if (
+        !database
+          .query("SELECT 1 FROM pragma_table_info('thread_liveness') WHERE name='origin'")
+          .get()
+      )
+        database.exec('ALTER TABLE thread_liveness ADD COLUMN origin TEXT');
       if (path !== ':memory:') {
         chmodSync(path, 0o600);
         for (const suffix of ['-wal', '-shm']) {
@@ -993,9 +1017,11 @@ const deliveryOf = (row: DeliveryRow): DeliveryRecord => ({
   ...describe(row),
 });
 
+const withOrigin = (work: WorkItem): WorkItem =>
+  work.continuation && !work.origin ? { ...work, origin: 'missing' } : work;
 const decodeJob = (row: JobRow): QueuedJob => ({
   id: row.id,
-  work: Schema.decodeUnknownSync(WorkItemSchema)(JSON.parse(row.payload)),
+  work: withOrigin(Schema.decodeUnknownSync(WorkItemSchema)(JSON.parse(row.payload))),
   ...columnsOf(row),
 });
 
@@ -1010,7 +1036,7 @@ const inspectRow = (row: DetailedJobRow): JobRecord => {
   }
   const work = Schema.decodeUnknownEither(WorkItemSchema)(parsed);
   return Either.isRight(work)
-    ? { id: row.id, work: work.right, ...columnsOf(row), ...details }
+    ? { id: row.id, work: withOrigin(work.right), ...columnsOf(row), ...details }
     : undecodableOf(row, details, parsed, decodeIssues(work.left));
 };
 
@@ -1597,7 +1623,10 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
           .transaction(() => {
             const row = database
               .query(
-                `SELECT ${OUTBOX_COLUMNS} FROM outbox
+                `SELECT ${OUTBOX_COLUMNS},
+                   (SELECT CASE WHEN json_valid(payload) THEN json_extract(payload,'$.reactions') END
+                    FROM jobs WHERE jobs.id = outbox.job_id) AS reactions
+                 FROM outbox
                  WHERE status = 'pending' AND available_at <= ?
                  ORDER BY available_at, id LIMIT 1`,
               )
@@ -1813,64 +1842,100 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
           .run(lastModified);
       });
 
-    const enqueue = (work: WorkItem, maxDepth = 10_000, approvalExpiryMs?: number) =>
+    const rememberMessages = (
+      repository: string,
+      number: number,
+      records: readonly import('../work-item.ts').TriggerRecord[],
+      jobId?: number,
+    ) =>
+      attempt('remember messages', () =>
+        database.transaction(() => remember(database, repository, number, records, jobId))(),
+      );
+    const history = (filter: typeof HistoryFilter.Type) =>
+      attempt('search history', () => search(database, filter));
+    const enqueue = (input: WorkItem, maxDepth = 10_000, approvalExpiryMs?: number) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        return yield* attempt('enqueue', () => {
-          // `fromThisDelivery`: a retry of the delivery that inserted the row on
-          // an attempt that did not finish is the job's origin, not a duplicate.
-          // Its own row is preferred when another job holds the interaction.
-          const existing = database
-            .query(
-              `SELECT id, delivery_id AS deliveryId FROM jobs
+        return yield* attempt(
+          'enqueue',
+          database.transaction(() => {
+            let work = input;
+            if (work.continuation) {
+              const row = database
+                .query(
+                  'SELECT origin,expires_at AS expiry FROM thread_liveness WHERE repository=? AND subject_kind=? AND subject_number=?',
+                )
+                .get(work.repository.toLowerCase(), work.subject.kind, work.subject.number) as {
+                origin: string | null;
+                expiry: number;
+              } | null;
+              const origin = row?.origin ? JSON.parse(row.origin) : 'missing';
+              work = { ...work, origin: row && row.expiry <= now ? 'expired' : origin };
+            }
+            // `fromThisDelivery`: a retry of the delivery that inserted the row on
+            // an attempt that did not finish is the job's origin, not a duplicate.
+            // Its own row is preferred when another job holds the interaction.
+            const existing = database
+              .query(
+                `SELECT id, delivery_id AS deliveryId FROM jobs
                WHERE delivery_id = ? OR interaction_id = ?
                ORDER BY delivery_id = ? DESC, id LIMIT 1`,
-            )
-            .get(work.deliveryId, work.interactionId, work.deliveryId) as {
-            id: number;
-            deliveryId: string;
-          } | null;
-          if (existing !== null)
-            return {
-              jobId: existing.id,
-              inserted: false,
-              fromThisDelivery: existing.deliveryId === work.deliveryId,
-            } as const;
-          const active = database
-            .query(`SELECT COUNT(*) AS count FROM jobs WHERE ${COUNTED_JOBS_WHERE}`)
-            .get() as { count: number };
-          if (active.count >= maxDepth) throw new QueueFull({ limit: maxDepth });
-          const holdExpiresAt =
-            work.approvalRequired === true && approvalExpiryMs !== undefined
-              ? now + approvalExpiryMs
-              : null;
-          const result = database
-            .query(
-              `INSERT INTO jobs
+              )
+              .get(work.deliveryId, work.interactionId, work.deliveryId) as {
+              id: number;
+              deliveryId: string;
+            } | null;
+            if (existing !== null)
+              return {
+                jobId: existing.id,
+                inserted: false,
+                fromThisDelivery: existing.deliveryId === work.deliveryId,
+              } as const;
+            const active = database
+              .query(`SELECT COUNT(*) AS count FROM jobs WHERE ${COUNTED_JOBS_WHERE}`)
+              .get() as { count: number };
+            if (active.count >= maxDepth) throw new QueueFull({ limit: maxDepth });
+            const holdExpiresAt =
+              work.approvalRequired === true && approvalExpiryMs !== undefined
+                ? now + approvalExpiryMs
+                : null;
+            const result = database
+              .query(
+                `INSERT INTO jobs
                 (delivery_id, interaction_id, payload, status, available_at, created_at, updated_at,
                  ready_at, hold_expires_at)
                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)
                ON CONFLICT DO NOTHING`,
-            )
-            .run(
-              work.deliveryId,
-              work.interactionId,
-              JSON.stringify(work),
-              now,
-              now,
-              now,
-              now,
-              holdExpiresAt,
-            );
-          const row = database
-            .query('SELECT id FROM jobs WHERE delivery_id = ? OR interaction_id = ?')
-            .get(work.deliveryId, work.interactionId) as { id: number };
-          return {
-            jobId: row.id,
-            inserted: result.changes === 1,
-            fromThisDelivery: result.changes === 1,
-          } as const;
-        });
+              )
+              .run(
+                work.deliveryId,
+                work.interactionId,
+                JSON.stringify(work),
+                now,
+                now,
+                now,
+                now,
+                holdExpiresAt,
+              );
+            const row = database
+              .query('SELECT id FROM jobs WHERE delivery_id = ? OR interaction_id = ?')
+              .get(work.deliveryId, work.interactionId) as { id: number };
+            if (result.changes && work.trigger)
+              remember(
+                database,
+                work.repository,
+                work.subject.number,
+                [work.trigger],
+                row.id,
+                work.origin,
+              );
+            return {
+              jobId: row.id,
+              inserted: result.changes === 1,
+              fromThisDelivery: result.changes === 1,
+            } as const;
+          }),
+        );
       });
 
     /** Without `approvalExpiryMs`, a hold this arms is dated from `ready_at`. */
@@ -2285,25 +2350,42 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
      * of the turn that asked.
      */
     const answerQuestion = (input: {
+      readonly history?: {
+        repository: string;
+        number: number;
+        records: readonly import('../work-item.ts').TriggerRecord[];
+      };
       readonly jobId: number;
       readonly questionId: string;
       readonly answerUrl: string;
     }) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        return yield* attempt(
-          'answer question',
-          () =>
-            database
-              .query(
-                `UPDATE jobs
+        return yield* attempt('answer question', () =>
+          database.transaction(() => {
+            const changed =
+              database
+                .query(
+                  `UPDATE jobs
                  SET question_id = NULL, question_answerers = NULL, question_asked_at = NULL,
                      hold_expires_at = NULL,
                      ready_at = ?, available_at = ?, last_error = NULL, updated_at = ?,
                      payload = json_set(payload, '$.answerUrl', ?)
-                 WHERE id = ? AND status = 'pending' AND question_id = ? AND json_valid(payload)`,
-              )
-              .run(now, now, now, input.answerUrl, input.jobId, input.questionId).changes === 1,
+                 WHERE id = ? AND status = 'pending' AND question_id = ? AND json_valid(payload)
+                   AND (hold_expires_at IS NULL OR hold_expires_at >= ?)`,
+                )
+                .run(now, now, now, input.answerUrl, input.jobId, input.questionId, now).changes ===
+              1;
+            if (changed && input.history)
+              remember(
+                database,
+                input.history.repository,
+                input.history.number,
+                input.history.records,
+                input.jobId,
+              );
+            return changed;
+          })(),
         );
       });
 
@@ -2483,6 +2565,7 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       failedBefore: number,
       heldBefore = Date.now(),
       approvalExpiryMs?: number,
+      historyBefore = completedBefore,
     ) =>
       attempt('maintain queue', () => {
         const now = Date.now();
@@ -2594,6 +2677,7 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
         // early makes the qualifier rescan and re-attribute an old comment as
         // fresh activity.
         database.query('DELETE FROM notification_cursors WHERE updated_at < ?').run(failedBefore);
+        expire(database, historyBefore);
         database.query('DELETE FROM thread_liveness WHERE expires_at < ?').run(now);
         database.exec('PRAGMA wal_checkpoint(PASSIVE)');
         const sizeBytes =
@@ -2636,11 +2720,12 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       });
 
     /**
-     * Arms one subject's live window: replies from untrusted participants may
+     * Arms one subject's live window: replies from trusted participants may
      * continue the work until it expires. Called when a trusted sender's
      * interaction produces a job; a later trusted trigger extends the window.
      */
     const markLive = (input: {
+      readonly origin?: WorkItem['origin'];
       readonly repository: string;
       readonly subjectKind: 'issue' | 'pull_request';
       readonly subjectNumber: number;
@@ -2651,16 +2736,17 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
         yield* attempt('arm thread liveness', () => {
           database
             .query(
-              `INSERT INTO thread_liveness (repository, subject_kind, subject_number, expires_at)
-               VALUES (?, ?, ?, ?)
+              `INSERT INTO thread_liveness (repository, subject_kind, subject_number, expires_at, origin)
+               VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(repository, subject_kind, subject_number)
-                 DO UPDATE SET expires_at = MAX(thread_liveness.expires_at, excluded.expires_at)`,
+                 DO UPDATE SET expires_at = MAX(thread_liveness.expires_at,excluded.expires_at), origin=excluded.origin`,
             )
             .run(
               input.repository.toLowerCase(),
               input.subjectKind,
               input.subjectNumber,
               input.expiresAt,
+              input.origin ? JSON.stringify(input.origin) : null,
             );
         });
       });
@@ -3337,9 +3423,27 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       outboxFor,
       notificationCursor,
       advanceNotificationCursor,
+      sandboxCursor: (scope: string) =>
+        attempt(
+          'read sandbox cursor',
+          () =>
+            database
+              .query<{ last_modified: string }, [string]>(
+                'SELECT last_modified FROM sandbox_pollers WHERE scope = ?',
+              )
+              .get(scope)?.last_modified,
+        ),
+      setSandboxCursor: (scope: string, modified: string) =>
+        attempt('write sandbox cursor', () => {
+          database
+            .query('INSERT OR REPLACE INTO sandbox_pollers (scope,last_modified) VALUES (?,?)')
+            .run(scope, modified);
+        }),
       pollerCursor,
       setPollerCursor,
       backlog,
+      history,
+      rememberMessages,
       enqueue,
       claim,
       claimFor,

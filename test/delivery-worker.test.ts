@@ -554,91 +554,107 @@ describe('DeliveryWorker', () => {
   // qualification would otherwise turn the reply into a second job and advance
   // the cursor past it, leaving the parked one waiting on a comment nothing
   // will look at again.
-  it('resumes a parked job on the answering reply instead of queuing a second one', async () => {
-    const reactions: string[] = [];
-    const requests: string[] = [];
-    const result = await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const queue = yield* WorkQueue;
-          const parked: WorkItem = {
-            deliveryId: 'asking-delivery',
-            interactionId: 'asking-interaction',
-            repository: 'edloidas/lictor',
-            sender: 'edloidas',
-            targets: ['adiutriel'],
-            reasons: ['mentioned'],
-            subject: {
-              kind: 'issue',
-              number: 17,
-              title: 'Keep the queue moving',
-              url: 'https://github.com/edloidas/lictor/issues/17',
-            },
-          };
-          const { jobId } = yield* queue.enqueue(parked);
-          const claimed = yield* queue.claim;
-          // Under the test clock the question is asked at the epoch, which puts
-          // it before the fixture comment rather than after it.
-          yield* queue.park({
-            jobId,
-            attemptNumber: claimed?.attempts ?? 1,
-            repository: parked.repository,
-            subjectNumber: parked.subject.number,
-            question: 'which branch?',
-            answerers: ['edloidas'],
-            askedAt: yield* Clock.currentTimeMillis,
-            expiresAt: 4_000_000_000_000,
-          });
-          yield* queue.receiveDelivery({
-            id: 'delivery-1',
-            event: 'notification',
-            body,
-            source: 'notification',
-          });
-          const processed = yield* (yield* DeliveryWorker).runOnce;
-          return {
-            jobId,
-            processed,
-            counts: yield* queue.counts,
-            job: yield* queue.job(jobId),
-            jobs: yield* queue.listJobs(10),
-            cursor: yield* queue.notificationCursor('14567'),
-            delivery: yield* queue.inspectDelivery('delivery-1'),
-            reactions,
-          };
-        }).pipe(
-          Effect.provide(Logger.remove(Logger.defaultLogger)),
-          Effect.provide(
-            services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), reactions, {
-              requests,
-            }),
+  it.each([false, true])(
+    'routes a reply according to question expiry (expired %s)',
+    async (expired) => {
+      const reactions: string[] = [];
+      const requests: string[] = [];
+      const result = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const queue = yield* WorkQueue;
+            const parked: WorkItem = {
+              deliveryId: 'asking-delivery',
+              interactionId: 'asking-interaction',
+              repository: 'edloidas/lictor',
+              sender: 'edloidas',
+              targets: ['adiutriel'],
+              reasons: ['mentioned'],
+              subject: {
+                kind: 'issue',
+                number: 17,
+                title: 'Keep the queue moving',
+                url: 'https://github.com/edloidas/lictor/issues/17',
+              },
+            };
+            const { jobId } = yield* queue.enqueue(parked);
+            const claimed = yield* queue.claim;
+            // Under the test clock the question is asked at the epoch, which puts
+            // it before the fixture comment rather than after it.
+            yield* queue.park({
+              jobId,
+              attemptNumber: claimed?.attempts ?? 1,
+              repository: parked.repository,
+              subjectNumber: parked.subject.number,
+              question: 'which branch?',
+              answerers: ['edloidas'],
+              askedAt: yield* Clock.currentTimeMillis,
+              expiresAt: expired ? 1 : 4_000_000_000_000,
+            });
+            if (expired) yield* TestClock.adjust('1 second');
+            yield* queue.receiveDelivery({
+              id: 'delivery-1',
+              event: 'notification',
+              body,
+              source: 'notification',
+            });
+            const processed = yield* (yield* DeliveryWorker).runOnce;
+            return {
+              history: (yield* queue.history({})).items,
+              jobId,
+              processed,
+              counts: yield* queue.counts,
+              job: yield* queue.job(jobId),
+              jobs: yield* queue.listJobs(10),
+              cursor: yield* queue.notificationCursor('14567'),
+              delivery: yield* queue.inspectDelivery('delivery-1'),
+              reactions,
+            };
+          }).pipe(
+            Effect.provide(Logger.remove(Logger.defaultLogger)),
+            Effect.provide(
+              services(
+                Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }),
+                reactions,
+                {
+                  requests,
+                },
+              ),
+            ),
+            Effect.provide(TestContext.TestContext),
           ),
-          Effect.provide(TestContext.TestContext),
         ),
-      ),
-    );
+      );
 
-    expect(result.processed).toBe(true);
-    // One job, not two: the reply resumed the row that asked.
-    expect(result.jobs).toHaveLength(1);
-    expect(result.job?.questionId).toBeUndefined();
-    expect(result.job?.work.answerUrl).toBe(
-      'https://github.com/edloidas/lictor/issues/17#issuecomment-99',
-    );
-    // Still the asking turn's, so resuming granted nothing the question did not
-    // already hold.
-    expect(result.job?.work.reasons).toEqual(['mentioned']);
-    expect(result.counts.pending).toBe(1);
-    expect(result.cursor).toBe(Date.parse('2026-08-21T10:00:00Z'));
-    expect(result.delivery?.decision).toEqual({
-      decision: 'answered',
-      answered: { jobId: result.jobId, resumed: true },
-    });
-    // Recorded rather than endorsed: the eyes reaction rides a fresh insert, so
-    // answering a question is currently acknowledged only by whatever the
-    // resumed job eventually posts.
-    expect(result.reactions).toEqual([]);
-  });
+      expect(result.processed).toBe(true);
+      const reply = result.history.find((m) => m.url.endsWith('issuecomment-99'));
+      if (expired) {
+        expect(result.jobs).toHaveLength(2);
+        expect(reply?.jobId).toBeGreaterThan(result.jobId);
+        return;
+      }
+      expect(reply?.jobId).toBe(result.jobId);
+      // One job, not two: the reply resumed the row that asked.
+      expect(result.jobs).toHaveLength(1);
+      expect(result.job?.questionId).toBeUndefined();
+      expect(result.job?.work.answerUrl).toBe(
+        'https://github.com/edloidas/lictor/issues/17#issuecomment-99',
+      );
+      // Still the asking turn's, so resuming granted nothing the question did not
+      // already hold.
+      expect(result.job?.work.reasons).toEqual(['mentioned']);
+      expect(result.counts.pending).toBe(1);
+      expect(result.cursor).toBe(Date.parse('2026-08-21T10:00:00Z'));
+      expect(result.delivery?.decision).toEqual({
+        decision: 'answered',
+        answered: { jobId: result.jobId, resumed: true },
+      });
+      // Recorded rather than endorsed: the eyes reaction rides a fresh insert, so
+      // answering a question is currently acknowledged only by whatever the
+      // resumed job eventually posts.
+      expect(result.reactions).toEqual([]);
+    },
+  );
 
   // One window can answer the parked question and carry a new request from
   // someone else; the delivery did both, and the record keeps both.

@@ -1,11 +1,12 @@
 import { chmodSync, mkdirSync, statfsSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Socket } from 'bun';
-import { Clock, Data, Effect } from 'effect';
+import { Clock, Data, Effect, Schema } from 'effect';
 import { LictorConfig } from '../config.ts';
 import { CredentialHealth } from '../github/credential-health.ts';
 import { grantedTools, mintGrant } from '../github/grant.ts';
 import { Policy } from '../policy.ts';
+import { HistoryFilter } from '../queue/history.ts';
 import { type ArtifactRecord, type DeliveryFilter, WorkQueue } from '../queue/work-queue.ts';
 
 /** The reply is JSON: retained bytes go out as text where they decode, base64 where not. */
@@ -171,6 +172,21 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
               credentialRejected: yield* health.isRejected,
             };
           }
+          case 'history.search': {
+            const filter = yield* Schema.decodeUnknown(Schema.parseJson(HistoryFilter))(
+              args[0] ?? '{}',
+              { onExcessProperty: 'error' },
+            ).pipe(
+              Effect.mapError(
+                () =>
+                  new ControlError({
+                    code: 'CONTROL_HISTORY_INVALID',
+                    message: 'Invalid history filter',
+                  }),
+              ),
+            );
+            return yield* queue.history(filter);
+          }
           case 'job.list':
             return yield* queue.listJobs(Number(args[0] ?? 100));
           case 'job.show': {
@@ -291,6 +307,9 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
             return yield* queue.maintenance(
               now - policy.completedRetentionDays * 86_400_000,
               now - policy.failedRetentionDays * 86_400_000,
+              now,
+              policy.approvalExpiryMs,
+              now - (policy.historyDays ?? 30) * 86_400_000,
             );
           }
           case 'backup': {
