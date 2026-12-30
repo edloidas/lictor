@@ -226,6 +226,12 @@ describe('RepositoryWorkspace', () => {
             );
           }
           expect((yield* manager.collectArtifacts(10, ['report.md']))[0]?.state).toBe('retained');
+          yield* manager.release(10, { retain: true });
+          const retained = join(sessionPath(home, 10) + '.failed-1', 'checkout');
+          expect(git(retained, 'status', '--porcelain')).toBe('');
+          const retry = yield* manager.acquire({ ...job, ref: 'older' }, policy('allowed'));
+          expect(git(retry.path, 'show', 'HEAD:report.md')).toBe('old');
+          expect(git(retained, 'show', 'HEAD:report.md')).toBe('new');
           yield* manager.release(10, { retain: false });
           expect(existsSync(sessionPath(home, 10))).toBe(false);
           expect(git(b.path, 'status', '--porcelain')).toBe('');

@@ -144,7 +144,9 @@ Never copy or link personal credentials into the daemon home.
 `LICTOR_WORKSPACE=temporary` (default) checks out the clone directly.
 With `LICTOR_WORKSPACE=worktree`, each job gets a fresh clone without
 a checkout in `sessions/job-<id>/store` and a detached linked worktree
-in `checkout` beside it. Both follow the same session cleanup policy.
+in `checkout` beside it. This requires a repository with a commit and
+Git supporting `git worktree add --relative-paths` so retained checkouts
+remain usable after a move. Both follow the same session cleanup policy.
 Jobs share neither Git configuration nor refs with your checkout or
 each other. This still downloads one clone per job. A worktree does
 not enforce OS-level access restrictions.

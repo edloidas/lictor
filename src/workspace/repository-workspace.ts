@@ -642,6 +642,7 @@ export class RepositoryWorkspace extends Effect.Service<RepositoryWorkspace>()(
                       'git',
                       'worktree',
                       'add',
+                      '--relative-paths',
                       '--detach',
                       path,
                       job.ref === undefined ? 'HEAD' : 'FETCH_HEAD',
@@ -652,7 +653,9 @@ export class RepositoryWorkspace extends Effect.Service<RepositoryWorkspace>()(
               if (checkout.exitCode !== 0) {
                 return yield* new WorkspaceError({
                   code: 'WORKSPACE_REF_UNAVAILABLE',
-                  message: 'Could not check out the requested ref',
+                  message: linked
+                    ? 'Could not create detached worktree. Check Git support for --relative-paths and that the ref names a commit'
+                    : 'Could not check out the requested ref',
                   retryable: false,
                 });
               }
