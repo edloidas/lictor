@@ -108,6 +108,8 @@ describe('local control plane', () => {
       ).pipe(Effect.map(Policy.make)),
     );
     let posts = 0;
+    let author = 'other';
+    const answerUrl = `${work.subject.url}#issuecomment-99`;
     let body = '';
     const stub = HttpClient.make((req) => {
       const post = req.method === 'POST';
@@ -116,7 +118,20 @@ describe('local control plane', () => {
         if (req.url.endsWith('/comments') && req.body._tag === 'Uint8Array')
           body = JSON.parse(new TextDecoder().decode(req.body.body)).body;
       }
-      const result = post ? { id: 123 } : [{ id: 123, body, user: { login: 'adiutriel' } }];
+      let result: unknown = [];
+      if (post && posts === 4)
+        return Effect.succeed(HttpClientResponse.fromWeb(req, new Response('{}', { status: 422 })));
+      if (post) result = { id: 123 };
+      else if (req.url.endsWith('/issues/comments/99'))
+        result = { html_url: answerUrl, user: { login: author } };
+      else if (req.url.includes('page=1&since='))
+        result = Array.from({ length: 100 }, () => ({
+          id: 1,
+          body: 'old',
+          user: { login: 'other' },
+        }));
+      else if (req.url.includes('page=2&since='))
+        result = [{ id: 123, body, user: { login: 'adiutriel' } }];
       return Effect.succeed(
         HttpClientResponse.fromWeb(
           req,
@@ -158,6 +173,7 @@ describe('local control plane', () => {
         expect(yield* Effect.isFailure(run('reply', { body: 'hello', account: 'other' }))).toBe(
           true,
         );
+        expect(yield* Effect.isFailure(run('reply', { body: 'cc @stranger' }))).toBe(true);
         expect(posts).toBe(0);
         expect(yield* Effect.isFailure(run('reply', { body: 'hello' }))).toBe(true);
         expect(yield* run('reply', { body: 'hello' })).toEqual({ id: 123 });
@@ -166,6 +182,23 @@ describe('local control plane', () => {
         expect(yield* run('react', { content: 'heart' })).toEqual({ id: 123 });
         expect(yield* run('notify', { recipient: 'alice', body: 'news' })).toEqual({ id: 123 });
         expect(body).toStartWith('@alice news');
+        const retry = { body: 'retry', key: 'retry-reply' };
+        expect(yield* Effect.isFailure(run('reply', retry))).toBe(true);
+        expect(yield* run('reply', retry)).toEqual({ id: 123 });
+        const active = yield* queue.claim;
+        const questionId = yield* queue.park({
+          jobId: id,
+          attemptNumber: active?.attempts ?? 1,
+          repository: work.repository,
+          subjectNumber: 14,
+          question: 'which?',
+          answerers: ['alice'],
+          askedAt: Date.now(),
+          expiresAt: Date.now() + 60000,
+        });
+        expect(yield* Effect.isFailure(run('resume', { questionId, answerUrl }))).toBe(true);
+        author = 'alice';
+        expect(yield* run('resume', { questionId, answerUrl })).toEqual({ changed: true });
         expect(yield* run('submit', { body: 'do this' })).toEqual({ jobId: 2 });
         expect(yield* run('submit', { body: 'do this' })).toEqual({ jobId: 2 });
         const other = yield* queue.enqueue({
@@ -311,7 +344,7 @@ describe('local control plane', () => {
               {
                 source: { kind: 'body', number: 14 },
                 poster: 'alice',
-                text: 'token=hidden',
+                text: 'token=hidden Authorization: Basic abc "password":"word with spaces"',
                 url: work.subject.url,
                 observedAt: 100,
                 clipped: false,
@@ -319,7 +352,7 @@ describe('local control plane', () => {
               },
             ]);
             const second = yield* client(first.nextCursor);
-            expect(second.items[0].text).toBe('[redacted]');
+            expect(second.items[0].text).toBe('[redacted] [redacted] [redacted]');
             expect(second.nextCursor).toBe(2);
             yield* health.suspend;
             const approved = yield* call(server.path, {

@@ -3446,6 +3446,21 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       setPollerCursor,
       backlog,
       history,
+      actionState: (key: string) =>
+        attempt(
+          'inspect operator action',
+          () =>
+            database.query('SELECT digest,receipt FROM operator_actions WHERE key=?').get(key) as {
+              digest: string;
+              receipt: string | null;
+            } | null,
+        ),
+      releaseAction: (key: string, digest: string) =>
+        attempt('release unsent action', () =>
+          database
+            .query('DELETE FROM operator_actions WHERE key=? AND digest=? AND receipt IS NULL')
+            .run(key, digest),
+        ),
       reserveAction: (key: string, digest: string, job: number, action: string, now: number) =>
         attempt(
           'reserve operator action',
@@ -3454,8 +3469,8 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
               .query('INSERT OR IGNORE INTO operator_actions VALUES(?,?,?,?,?,NULL)')
               .run(key, digest, job, action, now).changes;
             const row = database
-              .query('SELECT digest,receipt FROM operator_actions WHERE key=?')
-              .get(key) as { digest: string; receipt: string | null };
+              .query('SELECT digest,receipt,created FROM operator_actions WHERE key=?')
+              .get(key) as { created: number; digest: string; receipt: string | null };
             return { ...row, inserted };
           }),
         ),
