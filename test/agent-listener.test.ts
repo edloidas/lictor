@@ -137,6 +137,30 @@ describe('agent listener', () => {
           Effect.gen(function* () {
             const listener = yield* AgentListener;
             const { path } = yield* listener.open(7, 2, 'worker-a');
+            expect(
+              JSON.parse(
+                yield* send(path, JSON.stringify({ command: 'operator.thread', args: ['{}'] })),
+              ).ok,
+            ).toBe(false);
+            expect(
+              JSON.parse(
+                yield* send(
+                  path,
+                  JSON.stringify({
+                    command: 'operator.submit',
+                    args: [
+                      JSON.stringify({
+                        repository: 'edloidas/lictor',
+                        number: 14,
+                        key: 'new-task',
+                        account: 'adiutriel',
+                        body: 'test',
+                      }),
+                    ],
+                  }),
+                ),
+              ).ok,
+            ).toBe(false);
             // The forged identity is the point: the envelope has no field for it,
             // and anything smuggled alongside must not reach the broker.
             const answer = yield* send(
