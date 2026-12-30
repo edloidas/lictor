@@ -92,6 +92,29 @@ const positiveInteger = (name: string, fallback: number, maximum: number) =>
     }),
   );
 
+export const sandboxSubjects = Config.string('LICTOR_SANDBOX_SUBJECTS').pipe(
+  Config.map((value) =>
+    [
+      ...new Set(
+        value
+          .toLowerCase()
+          .split(',')
+          .map((s) => s.trim()),
+      ),
+    ].sort(),
+  ),
+  Config.validate({
+    message: 'Expected comma-separated owner/repository#number entries',
+    validation: (entries) =>
+      entries.every(
+        (entry) =>
+          /^[a-z0-9][a-z0-9-]*\/(?!\.{1,2}#)[a-z0-9_.-]+#[1-9]\d*$/.test(entry) &&
+          Number.isSafeInteger(Number(entry.split('#')[1])),
+      ),
+  }),
+  Config.option,
+);
+
 /**
  * Environment-backed configuration. Bun loads `.env` automatically, so nothing
  * here needs a dotenv shim — see `.env.example` for the expected keys.
@@ -102,7 +125,9 @@ const positiveInteger = (name: string, fallback: number, maximum: number) =>
 export class LictorConfig extends Effect.Service<LictorConfig>()('LictorConfig', {
   effect: Effect.gen(function* () {
     const databasePath = yield* statePath('LICTOR_DATABASE_PATH', 'lictor.sqlite');
+    const subjects = yield* sandboxSubjects;
     return {
+      ...(subjects._tag === 'Some' ? { sandboxSubjects: subjects.value } : {}),
       /**
        * Personal access token for the account the daemon acts as.
        *

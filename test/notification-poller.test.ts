@@ -1,17 +1,22 @@
 import { describe, expect, it } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { HttpClient, HttpClientRequest, HttpClientResponse } from '@effect/platform';
-import { Effect, Layer, Logger, Redacted } from 'effect';
-import { LictorConfig, stateDirOf } from '../src/config.ts';
+import { ConfigProvider, Effect, Layer, Logger, Redacted } from 'effect';
+import { LictorConfig, sandboxSubjects, stateDirOf } from '../src/config.ts';
 import { GitHubClient } from '../src/github/client.ts';
 import { CredentialHealth } from '../src/github/credential-health.ts';
 import { NotificationPoller } from '../src/notifications/poller.ts';
 import { Policy, parsePolicy } from '../src/policy.ts';
-import { WorkQueue } from '../src/queue/work-queue.ts';
+import { QueueError, WorkQueue } from '../src/queue/work-queue.ts';
 import type { WorkItem } from '../src/work-item.ts';
 
 const config = (
   overrides: {
     readonly notificationPollMs?: number;
+    readonly databasePath?: string;
+    readonly sandboxSubjects?: string[];
     readonly autoAcceptInviters?: readonly string[];
   } = {},
 ) =>
@@ -19,7 +24,8 @@ const config = (
     githubToken: Redacted.make('pat-value'),
     expectedLogin: 'adiutriel',
     trustedSenders: ['edloidas'],
-    databasePath: ':memory:',
+    databasePath: overrides.databasePath ?? ':memory:',
+    ...(overrides.sandboxSubjects ? { sandboxSubjects: overrides.sandboxSubjects } : {}),
     stateDir: stateDirOf(':memory:'),
     policyPath: 'unused',
     controlSocketPath: '/tmp/lictor-poller.sock',
@@ -95,6 +101,10 @@ const isInvitationList = (url: string): boolean =>
 const run = (
   listReplies: readonly Reply[],
   options: {
+    readonly databasePath?: string;
+    readonly sandboxSubjects?: string[];
+    readonly failCommit?: boolean;
+    readonly calls?: string[];
     readonly sweeps?: number;
     readonly maxQueueDepth?: number;
     readonly notificationPollMs?: number;
@@ -111,7 +121,7 @@ const run = (
     readonly runningJob?: boolean;
   } = {},
 ) => {
-  const calls: string[] = [];
+  const calls: string[] = options.calls ?? [];
   const headersSeen: Record<string, string | undefined>[] = [];
   return Effect.runPromise(
     Effect.scoped(
@@ -161,6 +171,7 @@ const run = (
             const ConfigLive = Layer.succeed(
               LictorConfig,
               config({
+                ...options,
                 ...(options.notificationPollMs === undefined
                   ? {}
                   : { notificationPollMs: options.notificationPollMs }),
@@ -179,7 +190,13 @@ const run = (
                   receiveDelivery: (delivery) =>
                     Effect.sync(() => {
                       calls.push(`STORE ${delivery.id}`);
-                    }).pipe(Effect.zipRight(queue.receiveDelivery(delivery))),
+                    }).pipe(
+                      Effect.zipRight(
+                        options.failCommit
+                          ? Effect.fail(new QueueError({ operation: 'store', cause: 'disk full' }))
+                          : queue.receiveDelivery(delivery),
+                      ),
+                    ),
                 }),
               ),
             ).pipe(
@@ -265,6 +282,96 @@ const run = (
 
 const marks = (calls: readonly string[]) =>
   calls.filter((call) => call.startsWith('PATCH') && call.includes('/notifications/threads/'));
+
+describe('sandbox intake', () => {
+  const subject = 'edloidas/lictor#1';
+  const scoped = { sandboxSubjects: [subject] };
+  it('rejects invalid scopes and canonicalizes equivalent lists', async () => {
+    const read = (value: string) =>
+      Effect.runPromise(
+        sandboxSubjects.pipe(
+          Effect.withConfigProvider(
+            ConfigProvider.fromMap(new Map([['LICTOR_SANDBOX_SUBJECTS', value]])),
+          ),
+        ),
+      );
+    for (const invalid of ['', 'owner/repo', '*/*#1', `${subject},`, `${subject},foo/bar#0`]) {
+      await expect(read(invalid)).rejects.toThrow();
+    }
+    expect(await read(`${subject}, ${subject.toUpperCase()}`)).toMatchObject({ value: [subject] });
+  });
+  it('accepts PR subjects and suppresses invitation handling during trials', async () => {
+    const pull = {
+      ...thread('1'),
+      subject: {
+        ...thread('1').subject,
+        type: 'PullRequest',
+        url: 'https://api.github.com/repos/edloidas/lictor/pulls/1',
+      },
+    };
+    const result = await run([{ body: [pull] }], {
+      ...scoped,
+      inviters: ['edloidas'],
+      acceptInvitations: true,
+    });
+    expect(marks(result.calls)[0]).toEndWith('/1');
+    expect(result.calls.some(isInvitationList)).toBe(false);
+  });
+  it('filters mixed pages before consuming depth or marking threads', async () => {
+    const first = Array.from({ length: 50 }, (_, i) => thread(String(i + 10)));
+    const wrong = { ...thread('1'), repository: { full_name: 'other/repo' } };
+    const unknown = {
+      ...thread('1'),
+      id: '7',
+      subject: { ...thread('1').subject, type: 'Discussion' },
+    };
+    const forged = {
+      ...thread('1'),
+      id: '8',
+      subject: { ...thread('1').subject, url: 'https://example.com/issues/1' },
+    };
+    const result = await run(
+      [
+        { body: first },
+        { body: [{ ...wrong, id: '6' }, unknown, forged, thread('1'), thread('2')] },
+      ],
+      { sandboxSubjects: [subject, 'edloidas/lictor#2'], maxQueueDepth: 1 },
+    );
+    expect(result.backlog).toBe(1);
+    expect(result.outcomes[0]?.deferred).toBe(true);
+    expect(marks(result.calls)).toHaveLength(1);
+    expect(marks(result.calls)[0]).toEndWith('/1');
+    expect(result.calls.at(-2)).toStartWith('STORE notification:1:');
+  });
+  it('keeps independent cursors across restarts, scope changes and failed commits', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'lictor-routing-'));
+    const db = { databasePath: join(directory, 'queue.sqlite') };
+    const page = (cursor: string) => [
+      { body: [thread('2')], headers: { 'last-modified': cursor } },
+    ];
+    try {
+      await run([{ body: [], headers: { 'last-modified': 'normal' } }], db);
+      const trial = await run(page('trial'), { ...db, ...scoped });
+      expect(trial.cursor).toBe('normal');
+      expect(trial.headersSeen[0]?.['if-modified-since']).toBeUndefined();
+      expect(trial.backlog).toBe(0);
+      const other = { ...db, sandboxSubjects: ['edloidas/lictor#2'] };
+      const calls: string[] = [];
+      await expect(run(page('failed'), { ...other, calls, failCommit: true })).rejects.toThrow();
+      expect(calls.at(-1)).toStartWith('STORE notification:2:');
+      expect(marks(calls)).toEqual([]);
+      const changed = await run([{ body: [], headers: { 'last-modified': 'other' } }], other);
+      expect(changed.headersSeen[0]?.['if-modified-since']).toBeUndefined();
+      const resumed = await run(page('trial'), { ...db, ...scoped });
+      expect(resumed.headersSeen[0]?.['if-modified-since']).toBe('trial');
+      const normal = await run(page('next'), db);
+      expect(normal.headersSeen[0]?.['if-modified-since']).toBe('normal');
+      expect(marks(normal.calls)[0]).toEndWith('/2');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('NotificationPoller', () => {
   it('stores every thread it sees and marks each read once', async () => {

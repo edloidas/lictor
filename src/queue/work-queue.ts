@@ -761,6 +761,10 @@ const migrate = (database: Database) => {
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         last_modified TEXT
       );
+      CREATE TABLE IF NOT EXISTS sandbox_pollers (
+        scope TEXT PRIMARY KEY,
+        last_modified TEXT NOT NULL
+      );
       -- How long a subject stays open to replies from untrusted participants.
       -- Armed when a trusted sender's interaction produces a job; expired rows
       -- are swept by maintenance.
@@ -3337,6 +3341,22 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       outboxFor,
       notificationCursor,
       advanceNotificationCursor,
+      sandboxCursor: (scope: string) =>
+        attempt(
+          'read sandbox cursor',
+          () =>
+            database
+              .query<{ last_modified: string }, [string]>(
+                'SELECT last_modified FROM sandbox_pollers WHERE scope = ?',
+              )
+              .get(scope)?.last_modified,
+        ),
+      setSandboxCursor: (scope: string, modified: string) =>
+        attempt('write sandbox cursor', () => {
+          database
+            .query('INSERT OR REPLACE INTO sandbox_pollers (scope,last_modified) VALUES (?,?)')
+            .run(scope, modified);
+        }),
       pollerCursor,
       setPollerCursor,
       backlog,
