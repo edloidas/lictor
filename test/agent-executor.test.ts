@@ -1149,6 +1149,7 @@ echo '${completedResult}' > "$2"
     expect(request.request?.env).toEqual({
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       HOME: '/tmp/lictor-workspace',
+      LICTOR_AGENT_JOB: '1',
       LANG: process.env.LANG ?? 'C.UTF-8',
       CODEX_HOME: join(stateDirOf(statePath), 'codex'),
       GIT_TERMINAL_PROMPT: '0',

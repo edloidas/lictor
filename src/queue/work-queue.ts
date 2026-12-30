@@ -3443,6 +3443,24 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       setPollerCursor,
       backlog,
       history,
+      taskPage: (after: number, limit: number, id?: number) =>
+        attempt('inspect tasks', () => {
+          const items = database
+            .query(`SELECT id,status,attempts,created_at AS createdAt,updated_at AS updatedAt,outcome,
+      CASE WHEN json_valid(payload) THEN json_extract(payload,'$.repository') END AS repository,
+      CASE WHEN json_valid(payload) THEN json_extract(payload,'$.subject.number') END AS number
+      FROM jobs WHERE id>? AND (? IS NULL OR id=?) ORDER BY id LIMIT ?`)
+            .all(after, id ?? null, id ?? null, limit) as { id: number }[];
+          const recent =
+            id === undefined
+              ? undefined
+              : database
+                  .query(
+                    'SELECT number,status,started_at AS startedAt,finished_at AS finishedAt FROM attempts WHERE job_id=? ORDER BY number DESC LIMIT 20',
+                  )
+                  .all(id);
+          return { items, nextCursor: items.at(-1)?.id ?? after, recent };
+        }),
       rememberMessages,
       enqueue,
       claim,

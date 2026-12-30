@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'bun:test';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Effect, Layer, Redacted } from 'effect';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { ControlPlane, type ControlRequest, ControlServer } from '../src/control/control-plane.ts';
@@ -166,6 +166,60 @@ describe('local control plane', () => {
             expect(
               yield* call(server.path, { command: 'history.search', args: ['{"unknown":1}'] }),
             ).toContain('CONTROL_HISTORY_INVALID');
+            const client = (after: number) =>
+              Effect.promise(async () => {
+                const child = Bun.spawn(
+                  [process.execPath, 'src/control/operator-mcp.ts', server.path],
+                  {
+                    stdin: 'pipe',
+                    stdout: 'pipe',
+                    env: {
+                      LICTOR_CODEX_HOME: dirname(server.path),
+                      LICTOR_DATABASE_PATH: join(dirname(server.path), 'unused'),
+                    },
+                  },
+                );
+                child.stdin.write(
+                  ['initialize', 'tools/list', 'tools/call']
+                    .map((method, id) =>
+                      JSON.stringify({
+                        jsonrpc: '2.0',
+                        id,
+                        method,
+                        params: {
+                          name: 'thread',
+                          arguments: { repository: work.repository, number: 14, after, limit: 1 },
+                        },
+                      }),
+                    )
+                    .join('\n') + '\n',
+                );
+                child.stdin.end();
+                const stdout = await child.stdout.text();
+                expect(await child.exited).toBe(0);
+                const replies = stdout
+                  .trim()
+                  .split('\n')
+                  .map((line) => JSON.parse(line));
+                expect(replies[1].result.tools.length).toBeGreaterThan(5);
+                return JSON.parse(replies[2].result.content[0].text);
+              });
+            const first = yield* client(0);
+            expect(first.items[0].text).toBe('shared history');
+            yield* queue.rememberMessages(work.repository, 14, [
+              {
+                source: { kind: 'body', number: 14 },
+                poster: 'alice',
+                text: 'token=hidden',
+                url: work.subject.url,
+                observedAt: 100,
+                clipped: false,
+                revision: 'second',
+              },
+            ]);
+            const second = yield* client(first.nextCursor);
+            expect(second.items[0].text).toBe('[redacted]');
+            expect(second.nextCursor).toBe(2);
             yield* health.suspend;
             const approved = yield* call(server.path, {
               command: 'job.approve',

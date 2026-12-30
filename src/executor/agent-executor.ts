@@ -615,6 +615,7 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
                     .filter(Boolean)
                     .join(':'),
                   HOME: workdir,
+                  LICTOR_AGENT_JOB: '1',
                   LANG: process.env.LANG ?? 'C.UTF-8',
                   CODEX_HOME: codexHome,
                   // Token-free, non-interactive: git must fail fast on a credential
