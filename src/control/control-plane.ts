@@ -287,7 +287,7 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
                     clipped: clipped || text.length > 4096,
                     text: text
                       .replace(
-                        /(?:github_pat_|gh[pousr]_|sk-)[\w-]+|(?:authorization|token|password|secret)\s*[:=]\s*(?:bearer\s+)?\S+/gi,
+                        /(?:github_pat_|gh[pousr]_|sk-)[\w-]+|["']?(?:authorization|token|password|secret)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)/gi,
                         '[redacted]',
                       )
                       .slice(0, 4096),
