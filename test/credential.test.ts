@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'bun:test';
-import { HttpClient, HttpClientRequest, HttpClientResponse } from '@effect/platform';
 import { Effect, Layer, Redacted, Ref } from 'effect';
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { GitHubClient } from '../src/github/client.ts';
 import { GitHubCredential } from '../src/github/credential.ts';
 
 const ConfigLive = Layer.succeed(
   LictorConfig,
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('pat-value'),
     expectedLogin: 'adiutriel',
     trustedSenders: [],
@@ -32,7 +32,7 @@ const ConfigLive = Layer.succeed(
   }),
 );
 
-const CredentialLive = GitHubCredential.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
+const CredentialLive = GitHubCredential.layer.pipe(Layer.provide(ConfigLive));
 
 const credential = <A, E>(effect: Effect.Effect<A, E, GitHubCredential>) =>
   Effect.runPromise(Effect.provide(effect, CredentialLive));
@@ -87,7 +87,7 @@ describe('GitHubClient', () => {
             ),
           ),
         );
-        const ClientLive = GitHubClient.DefaultWithoutDependencies.pipe(
+        const ClientLive = GitHubClient.layer.pipe(
           Layer.provide(Layer.merge(CredentialLive, Layer.succeed(HttpClient.HttpClient, stub))),
         );
 
@@ -130,14 +130,14 @@ describe('GitHubClient', () => {
         );
         const RotatingCredential = Layer.succeed(
           GitHubCredential,
-          GitHubCredential.make({
+          GitHubCredential.of({
             token: Ref.updateAndGet(issued, (count) => count + 1).pipe(
               Effect.map((count) => Redacted.make(`token-${count}`)),
             ),
             gitAuthHeader: Effect.succeed(Redacted.make('unused')),
           }),
         );
-        const ClientLive = GitHubClient.DefaultWithoutDependencies.pipe(
+        const ClientLive = GitHubClient.layer.pipe(
           Layer.provide(
             Layer.merge(RotatingCredential, Layer.succeed(HttpClient.HttpClient, stub)),
           ),

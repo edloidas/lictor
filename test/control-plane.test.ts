@@ -3,8 +3,8 @@ import { describe, expect, it } from 'bun:test';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { HttpClient, HttpClientResponse } from '@effect/platform';
 import { Effect, Layer, Redacted } from 'effect';
+import { HttpClient, HttpClientResponse } from 'effect/http';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { ControlPlane, type ControlRequest, ControlServer } from '../src/control/control-plane.ts';
 import { GitHubClient } from '../src/github/client.ts';
@@ -31,7 +31,7 @@ const work: WorkItem = {
 };
 
 const config = (controlSocketPath: string) =>
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
     trustedSenders: [],
@@ -58,14 +58,14 @@ const config = (controlSocketPath: string) =>
 /** One plane over its own in-memory queue, under the given policy document. */
 const planeUnder = (policySource: string, socketPath: string) => {
   const ConfigLive = Layer.succeed(LictorConfig, config(socketPath));
-  const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-  const PlaneLive = ControlPlane.DefaultWithoutDependencies.pipe(
+  const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
+  const PlaneLive = ControlPlane.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         ConfigLive,
-        Layer.effect(Policy, parsePolicy(policySource).pipe(Effect.map(Policy.make))),
+        Layer.effect(Policy, parsePolicy(policySource).pipe(Effect.map(Policy.of))),
         QueueLive,
-        CredentialHealth.Default,
+        CredentialHealth.layer,
       ),
     ),
   );
@@ -73,7 +73,7 @@ const planeUnder = (policySource: string, socketPath: string) => {
 };
 
 const call = (path: string, request: ControlRequest) =>
-  Effect.async<string, Error>((resume) => {
+  Effect.callback<string, Error>((resume) => {
     const chunks: Buffer[] = [];
     Bun.connect({
       unix: path,
@@ -98,17 +98,17 @@ describe('local control plane', () => {
   it('fences operator actions and reconciles a lost comment receipt', async () => {
     const cfg = Layer.succeed(
       LictorConfig,
-      LictorConfig.make({
+      LictorConfig.of({
         ...config('unused'),
         sandboxSubjects: ['edloidas/lictor#14', 'edloidas/lictor#16'],
       }),
     );
-    const q = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(cfg));
+    const q = WorkQueue.layer.pipe(Layer.provide(cfg));
     const policy = Layer.effect(
       Policy,
       parsePolicy(
         '[repositories]\nallow=["edloidas/lictor"]\n[defaults]\nsenders=["alice"]\n[defaults.capabilities]\ncomment=true',
-      ).pipe(Effect.map(Policy.make)),
+      ).pipe(Effect.map(Policy.of)),
     );
     let posts = 0;
     let reads = 0;
@@ -160,16 +160,16 @@ describe('local control plane', () => {
         ),
       );
     });
-    const github = GitHubClient.DefaultWithoutDependencies.pipe(
+    const github = GitHubClient.layer.pipe(
       Layer.provide(
         Layer.merge(
-          GitHubCredential.DefaultWithoutDependencies.pipe(Layer.provide(cfg)),
+          GitHubCredential.layer.pipe(Layer.provide(cfg)),
           Layer.succeed(HttpClient.HttpClient, stub),
         ),
       ),
     );
-    const plane = ControlPlane.DefaultWithoutDependencies.pipe(
-      Layer.provide(Layer.mergeAll(cfg, q, policy, github, CredentialHealth.Default)),
+    const plane = ControlPlane.layer.pipe(
+      Layer.provide(Layer.mergeAll(cfg, q, policy, github, CredentialHealth.layer)),
     );
     await Effect.runPromise(
       Effect.gen(function* () {
@@ -280,7 +280,7 @@ describe('local control plane', () => {
     const databasePath = join(directory, 'lictor.sqlite');
     const ConfigLive = Layer.succeed(
       LictorConfig,
-      LictorConfig.make({
+      LictorConfig.of({
         githubToken: Redacted.make('test-token'),
         expectedLogin: 'adiutriel',
         trustedSenders: [],
@@ -306,18 +306,16 @@ describe('local control plane', () => {
     );
     const PolicyLive = Layer.effect(
       Policy,
-      parsePolicy('[defaults]\nexecution = "approval"').pipe(Effect.map(Policy.make)),
+      parsePolicy('[defaults]\nexecution = "approval"').pipe(Effect.map(Policy.of)),
     );
-    const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-    const HealthLive = CredentialHealth.Default;
+    const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
+    const HealthLive = CredentialHealth.layer;
     // No broker is provided; ControlPlane no longer depends on one, so
     // `capability.mcp` below is expected to come back unrecognized.
-    const PlaneLive = ControlPlane.DefaultWithoutDependencies.pipe(
+    const PlaneLive = ControlPlane.layer.pipe(
       Layer.provide(Layer.mergeAll(ConfigLive, PolicyLive, QueueLive, HealthLive)),
     );
-    const ServerLive = ControlServer.DefaultWithoutDependencies.pipe(
-      Layer.provide(Layer.merge(ConfigLive, PlaneLive)),
-    );
+    const ServerLive = ControlServer.layer.pipe(Layer.provide(Layer.merge(ConfigLive, PlaneLive)));
     try {
       const result = await Effect.runPromise(
         Effect.scoped(
@@ -602,7 +600,7 @@ describe('local control plane', () => {
     const path = join(directory, 'queue.sqlite');
     const ConfigLive = Layer.succeed(
       LictorConfig,
-      LictorConfig.make({
+      LictorConfig.of({
         githubToken: Redacted.make('pat-value'),
         expectedLogin: 'adiutriel',
         trustedSenders: ['edloidas'],
@@ -628,11 +626,11 @@ describe('local control plane', () => {
     );
     const PolicyLive = Layer.effect(
       Policy,
-      parsePolicy('[defaults]\nexecution = "automatic"').pipe(Effect.map(Policy.make)),
+      parsePolicy('[defaults]\nexecution = "automatic"').pipe(Effect.map(Policy.of)),
     );
-    const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-    const PlaneLive = ControlPlane.DefaultWithoutDependencies.pipe(
-      Layer.provide(Layer.mergeAll(ConfigLive, PolicyLive, QueueLive, CredentialHealth.Default)),
+    const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
+    const PlaneLive = ControlPlane.layer.pipe(
+      Layer.provide(Layer.mergeAll(ConfigLive, PolicyLive, QueueLive, CredentialHealth.layer)),
     );
 
     try {
@@ -703,7 +701,7 @@ describe('local control plane', () => {
             list: yield* plane.execute({ command: 'job.list', args: [] }),
             repositories: yield* plane.execute({ command: 'repository.list', args: [] }),
             // What keeps the broker and the levers off the row.
-            acting: yield* Effect.either((yield* WorkQueue).job(rejected.jobId)),
+            acting: yield* Effect.result((yield* WorkQueue).job(rejected.jobId)),
           };
         }),
       );
@@ -724,7 +722,7 @@ describe('local control plane', () => {
       const { decodeError } = shown.rejected as { decodeError: string };
       expect(decodeError).toStartWith('reasons: Expected');
       expect(Buffer.byteLength(decodeError)).toBeLessThanOrEqual(2048);
-      expect(shown.acting._tag).toBe('Left');
+      expect(shown.acting._tag).toBe('Failure');
       expect(shown.unparsed).toMatchObject({
         id: unparsed.jobId,
         undecodable: true,
@@ -755,24 +753,24 @@ describe('local control plane', () => {
 
   it('fails job.show on a database error instead of answering not found', async () => {
     const ConfigLive = Layer.succeed(LictorConfig, config('unused.sock'));
-    const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
+    const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
     const FailingQueue = Layer.effect(
       WorkQueue,
       Effect.map(WorkQueue, (queue) =>
-        WorkQueue.make({
+        WorkQueue.of({
           ...queue,
           inspectJob: () =>
             Effect.fail(new QueueError({ operation: 'inspect job', cause: 'database locked' })),
         }),
       ),
     ).pipe(Layer.provide(QueueLive));
-    const PlaneLive = ControlPlane.DefaultWithoutDependencies.pipe(
+    const PlaneLive = ControlPlane.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
           ConfigLive,
-          Layer.effect(Policy, parsePolicy('').pipe(Effect.map(Policy.make))),
+          Layer.effect(Policy, parsePolicy('').pipe(Effect.map(Policy.of))),
           FailingQueue,
-          CredentialHealth.Default,
+          CredentialHealth.layer,
         ),
       ),
     );
@@ -780,12 +778,12 @@ describe('local control plane', () => {
     const shown = await Effect.runPromise(
       Effect.scoped(
         Effect.flatMap(ControlPlane, (plane) =>
-          Effect.either(plane.execute({ command: 'job.show', args: ['1'] })),
+          Effect.result(plane.execute({ command: 'job.show', args: ['1'] })),
         ).pipe(Effect.provide(PlaneLive)),
       ),
     );
 
-    expect(shown._tag).toBe('Left');
+    expect(shown._tag).toBe('Failure');
   });
 
   // ! The approval is the authorization decision. Minting at the first claim
@@ -827,7 +825,7 @@ describe('local control plane', () => {
           const queue = yield* WorkQueue;
           const plane = yield* ControlPlane;
           const { jobId } = yield* queue.enqueue(work);
-          const refused = yield* Effect.either(
+          const refused = yield* Effect.result(
             plane.execute({ command: 'job.approve', args: [String(jobId)] }),
           );
           // Same locked-down repository, but a job that was never held.
@@ -857,10 +855,10 @@ describe('local control plane', () => {
     // ! that is not held has always been an inert `no_change`, and a repository
     // ! locked down to nothing must not turn every such call into an error.
     expect(result.notHeld).toMatchObject({ changed: false });
-    expect(result.refused._tag).toBe('Left');
-    expect((result.refused as { left: { code: string } }).left.code).toBe(
-      'CONTROL_APPROVAL_WITHOUT_CAPABILITY',
-    );
+    expect(result.refused).toMatchObject({
+      _tag: 'Failure',
+      failure: { code: 'CONTROL_APPROVAL_WITHOUT_CAPABILITY' },
+    });
     // Still held, and still approvable once the policy is corrected.
     expect(result.job?.grant).toBeUndefined();
     expect(result.job?.work.approvalRequired).toBe(true);
@@ -869,7 +867,7 @@ describe('local control plane', () => {
   it('answers a parked question, and refuses a job that is not waiting on one', async () => {
     const ConfigLive = Layer.succeed(
       LictorConfig,
-      LictorConfig.make({
+      LictorConfig.of({
         githubToken: Redacted.make('test-token'),
         expectedLogin: 'adiutriel',
         trustedSenders: [],
@@ -895,11 +893,11 @@ describe('local control plane', () => {
     );
     const PolicyLive = Layer.effect(
       Policy,
-      parsePolicy('[defaults]\nexecution = "automatic"').pipe(Effect.map(Policy.make)),
+      parsePolicy('[defaults]\nexecution = "automatic"').pipe(Effect.map(Policy.of)),
     );
-    const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-    const PlaneLive = ControlPlane.DefaultWithoutDependencies.pipe(
-      Layer.provide(Layer.mergeAll(ConfigLive, PolicyLive, QueueLive, CredentialHealth.Default)),
+    const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
+    const PlaneLive = ControlPlane.layer.pipe(
+      Layer.provide(Layer.mergeAll(ConfigLive, PolicyLive, QueueLive, CredentialHealth.layer)),
     );
     const answerUrl = 'https://github.com/edloidas/lictor/issues/14#issuecomment-9';
 
@@ -909,10 +907,10 @@ describe('local control plane', () => {
           const queue = yield* WorkQueue;
           const plane = yield* ControlPlane;
           const { jobId } = yield* queue.enqueue({ ...work, approvalRequired: false });
-          const notWaiting = yield* Effect.either(
+          const notWaiting = yield* Effect.result(
             plane.execute({ command: 'job.answer', args: [String(jobId), answerUrl] }),
           );
-          const missing = yield* Effect.either(
+          const missing = yield* Effect.result(
             plane.execute({ command: 'job.answer', args: [String(jobId + 99), answerUrl] }),
           );
           const claimed = yield* queue.claim;
@@ -947,12 +945,12 @@ describe('local control plane', () => {
               }),
             ),
           ).toBe(true);
-          const notAUrl = yield* Effect.either(
+          const notAUrl = yield* Effect.result(
             plane.execute({ command: 'job.answer', args: [String(jobId), 'ftp://elsewhere'] }),
           );
           // The bound is what stops an answer nobody can read being written
           // into the payload the agent is handed.
-          const tooLong = yield* Effect.either(
+          const tooLong = yield* Effect.result(
             plane.execute({
               command: 'job.answer',
               args: [String(jobId), `https://github.com/${'x'.repeat(2048)}`],
@@ -977,20 +975,20 @@ describe('local control plane', () => {
     );
 
     expect(result.notWaiting).toMatchObject({
-      _tag: 'Left',
-      left: { code: 'CONTROL_JOB_NOT_WAITING' },
+      _tag: 'Failure',
+      failure: { code: 'CONTROL_JOB_NOT_WAITING' },
     });
     expect(result.missing).toMatchObject({
-      _tag: 'Left',
-      left: { code: 'CONTROL_JOB_NOT_FOUND' },
+      _tag: 'Failure',
+      failure: { code: 'CONTROL_JOB_NOT_FOUND' },
     });
     expect(result.notAUrl).toMatchObject({
-      _tag: 'Left',
-      left: { code: 'CONTROL_ANSWER_URL_INVALID' },
+      _tag: 'Failure',
+      failure: { code: 'CONTROL_ANSWER_URL_INVALID' },
     });
     expect(result.tooLong).toMatchObject({
-      _tag: 'Left',
-      left: { code: 'CONTROL_ANSWER_URL_INVALID' },
+      _tag: 'Failure',
+      failure: { code: 'CONTROL_ANSWER_URL_INVALID' },
     });
     expect(result.answered).toEqual({ changed: true, jobId: result.jobId });
     expect(result.job?.questionId).toBeUndefined();

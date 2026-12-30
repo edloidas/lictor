@@ -50,7 +50,7 @@ const policy = (clone: 'allowed' | 'denied' = 'denied'): RepositoryPolicy => ({
 });
 
 const config = (home: string, linked = false) =>
-  LictorConfig.make({
+  LictorConfig.of({
     ...(linked ? { workspace: 'worktree' as const } : {}),
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
@@ -82,21 +82,21 @@ const sessionPath = (home: string, jobId: number) => join(sessions(home), `job-$
 
 const service = (
   home: string,
-  run: InstanceType<typeof ProcessRunner>['run'],
-  statfs: InstanceType<typeof DiskStat>['statfs'] = () => ({
+  run: (typeof ProcessRunner.Service)['run'],
+  statfs: (typeof DiskStat.Service)['statfs'] = () => ({
     bavail: 8 * 1024 * 1024,
     bsize: 512,
   }),
   linked = false,
 ) =>
-  RepositoryWorkspace.DefaultWithoutDependencies.pipe(
+  RepositoryWorkspace.layer.pipe(
     Layer.provide(Layer.succeed(LictorConfig, config(home, linked))),
-    Layer.provide(Layer.succeed(ProcessRunner, ProcessRunner.make({ run }))),
-    Layer.provide(Layer.succeed(DiskStat, DiskStat.make({ statfs }))),
+    Layer.provide(Layer.succeed(ProcessRunner, ProcessRunner.of({ run }))),
+    Layer.provide(Layer.succeed(DiskStat, DiskStat.of({ statfs }))),
     Layer.provide(
       Layer.succeed(
         GitHubCredential,
-        GitHubCredential.make({
+        GitHubCredential.of({
           token: Effect.succeed(Redacted.make('secret-token')),
           gitAuthHeader: Effect.succeed(Redacted.make('Basic c2VjcmV0')),
         }),
@@ -105,9 +105,7 @@ const service = (
     // Real queue over the temp home's database: git invocations land in
     // `capability_audit`, asserted by reading the file after the run.
     Layer.provide(
-      WorkQueue.DefaultWithoutDependencies.pipe(
-        Layer.provide(Layer.succeed(LictorConfig, config(home, linked))),
-      ),
+      WorkQueue.layer.pipe(Layer.provide(Layer.succeed(LictorConfig, config(home, linked)))),
     ),
   );
 
@@ -128,7 +126,7 @@ const ok = () => ({
   stderrTruncated: false,
 });
 
-type Acquire = InstanceType<typeof RepositoryWorkspace>['acquire'];
+type Acquire = (typeof RepositoryWorkspace.Service)['acquire'];
 
 /** Builds (not runs) an `acquire`, so each test decides how to interpret it. */
 /**
@@ -142,7 +140,7 @@ type Acquire = InstanceType<typeof RepositoryWorkspace>['acquire'];
  */
 const failedWith = (exit: Exit.Exit<unknown, unknown>): WorkspaceError => {
   expect(Exit.isFailure(exit)).toBe(true);
-  const failure = Exit.isFailure(exit) ? Cause.failureOption(exit.cause) : Option.none();
+  const failure = Exit.isFailure(exit) ? Cause.findErrorOption(exit.cause) : Option.none();
   expect(Option.isSome(failure)).toBe(true);
   const error = Option.getOrThrow(failure);
   expect(error).toBeInstanceOf(WorkspaceError);
@@ -151,9 +149,9 @@ const failedWith = (exit: Exit.Exit<unknown, unknown>): WorkspaceError => {
 
 const acquiring = (
   home: string,
-  run: InstanceType<typeof ProcessRunner>['run'],
+  run: (typeof ProcessRunner.Service)['run'],
   request: Parameters<Acquire>[0] = job,
-  statfs?: InstanceType<typeof DiskStat>['statfs'],
+  statfs?: (typeof DiskStat.Service)['statfs'],
 ) =>
   Effect.gen(function* () {
     const manager = yield* RepositoryWorkspace;
@@ -192,7 +190,7 @@ describe('RepositoryWorkspace', () => {
       git(home, 'branch', 'older');
       commit('new');
       git(home, 'config', 'private.marker', 'personal');
-      const run: InstanceType<typeof ProcessRunner>['run'] = (request) =>
+      const run: (typeof ProcessRunner.Service)['run'] = (request) =>
         Effect.sync(() => {
           const args = request.command
             .slice(1)
@@ -227,7 +225,7 @@ describe('RepositoryWorkspace', () => {
           }
           expect((yield* manager.collectArtifacts(10, ['report.md']))[0]?.state).toBe('retained');
           yield* manager.release(10, { retain: true });
-          const retained = join(sessionPath(home, 10) + '.failed-1', 'checkout');
+          const retained = join(`${sessionPath(home, 10)}.failed-1`, 'checkout');
           expect(git(retained, 'status', '--porcelain')).toBe('');
           const retry = yield* manager.acquire({ ...job, ref: 'older' }, policy('allowed'));
           expect(git(retry.path, 'show', 'HEAD:report.md')).toBe('old');
@@ -446,7 +444,7 @@ describe('RepositoryWorkspace', () => {
       // Terminal, or every attempt pays these checks again before dying the
       // same death — a policy decision cannot change between attempts.
       const failure = Option.getOrUndefined(
-        Cause.failureOption(exit._tag === 'Failure' ? exit.cause : Cause.empty),
+        Cause.findErrorOption(exit._tag === 'Failure' ? exit.cause : Cause.empty),
       );
       expect(failure?._tag === 'WorkspaceError' ? failure.retryable : undefined).toBe(false);
     });
@@ -650,7 +648,7 @@ describe('RepositoryWorkspace', () => {
 
       expect(exit._tag).toBe('Failure');
       if (exit._tag !== 'Failure') return;
-      const failure = Option.getOrUndefined(Cause.failureOption(exit.cause));
+      const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
       expect(failure?._tag).toBe('WorkspaceError');
       expect(failure?._tag === 'WorkspaceError' ? failure.retryable : undefined).not.toBe(false);
       expect(failure?._tag === 'WorkspaceError' ? failure.retryAfterMs : undefined).toBe(
@@ -786,7 +784,7 @@ describe('RepositoryWorkspace', () => {
           // every id reporting dead from the queue. The fork begins
           // executing at the sweep's first suspension — the `rm` of an
           // entry ahead of `job-10` — so ownership lands mid-loop.
-          const retry = yield* Effect.forkDaemon(manager.acquire(job, policy('allowed')));
+          const retry = yield* Effect.forkDetach(manager.acquire(job, policy('allowed')));
           yield* manager.sweep(Effect.succeed(new Set<number>()));
           yield* Fiber.join(retry);
         }).pipe(Effect.provide(workspace)),
@@ -847,7 +845,7 @@ describe('RepositoryWorkspace', () => {
         }),
       );
 
-      expect(Exit.isInterrupted(exit)).toBe(true);
+      expect(Exit.hasInterrupts(exit)).toBe(true);
       expect(existsSync(sessionPath(home, 10))).toBe(false);
       expect(
         readdirSync(sessions(home)).filter((name) => name.startsWith('job-10.failed-')),
@@ -938,7 +936,7 @@ describe('RepositoryWorkspace', () => {
 
         expect(failedWith(exit).code).toBe('WORKSPACE_DISK_EXHAUSTED');
         if (exit._tag !== 'Failure') return;
-        const failure = Option.getOrUndefined(Cause.failureOption(exit.cause));
+        const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
         expect(failure?._tag).toBe('WorkspaceError');
         expect(failure?._tag === 'WorkspaceError' ? failure.retryable : undefined).not.toBe(false);
         expect(failure?._tag === 'WorkspaceError' ? failure.retryAfterMs : undefined).toBe(

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { Cause, Clock, Data, Effect, JSONSchema, Schema } from 'effect';
+import { Cause, Clock, Context, Data, Effect, Layer, Schema } from 'effect';
 import { bounded } from '../bounded.ts';
 import { LictorConfig } from '../config.ts';
 import { AgentListener } from '../control/agent-listener.ts';
@@ -31,29 +31,24 @@ export class ExecutorError extends Data.TaggedError('ExecutorError')<{
 }> {}
 
 const ExecutorResult = Schema.Struct({
-  status: Schema.Literal('completed', 'needs_input', 'rejected', 'failed'),
+  status: Schema.Literals(['completed', 'needs_input', 'rejected', 'failed']),
   summary: Schema.String,
-  artifacts: Schema.optional(Schema.Array(Schema.String)),
+  artifacts: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 export type ExecutorResult = Schema.Schema.Type<typeof ExecutorResult>;
 
 /**
  * The result shape as `--output-schema` takes it, derived from the decoder so
  * the advertised contract cannot drift from the accepted one. Codex sends it
- * with `strict: true`, which is why it departs from what `JSONSchema.make`
- * emits: no optional properties, and no `$schema`.
+ * with `strict: true`, so every field is required and extra keys are forbidden.
  */
 const resultJsonSchema = (): string => {
-  const { type, properties, additionalProperties } = JSONSchema.make(ExecutorResult) as {
-    readonly type: string;
-    readonly properties: Record<string, unknown>;
-    readonly additionalProperties: boolean;
-  };
+  const { type, properties } = Schema.toJsonSchemaDocument(ExecutorResult).schema;
   return JSON.stringify({
     type,
     properties,
-    required: Object.keys(properties),
-    additionalProperties,
+    required: Object.keys(ExecutorResult.fields),
+    additionalProperties: false,
   });
 };
 
@@ -103,7 +98,7 @@ type Persona =
 const loadPersona = (path: string): Effect.Effect<Persona> =>
   Effect.tryPromise({ try: () => Bun.file(path).text(), catch: (cause) => cause }).pipe(
     Effect.map((text): Persona => ({ state: 'present', text, bytes: Buffer.byteLength(text) })),
-    Effect.catchAll((error) =>
+    Effect.catch((error) =>
       Effect.tryPromise(() => lstat(path)).pipe(
         Effect.match({
           onFailure: (): Persona => ({ state: 'absent' }),
@@ -428,339 +423,334 @@ const sweepDeadRuns = (runsRoot: string): Effect.Effect<void> =>
       rmSync(join(runsRoot, entry.name), { recursive: true, force: true });
     }
   }).pipe(
-    Effect.catchAll((cause) =>
+    Effect.catch((cause) =>
       Effect.logWarning('Stale run directories could not be swept').pipe(
         Effect.annotateLogs({ path: runsRoot, error: describeCause(Cause.fail(cause)) }),
       ),
     ),
   );
 
-export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecutor', {
-  effect: Effect.gen(function* () {
-    const config = yield* LictorConfig;
-    const processes = yield* ProcessRunner;
-    const listener = yield* AgentListener;
-    const queue = yield* WorkQueue;
-    /**
-     * Makes the agent's process group findable by whatever daemon owns the
-     * database next. Only Codex gets one: it is the child that runs for minutes
-     * and acts on the subject, and the only one whose second run would repeat
-     * side effects that already landed.
-     */
-    const register: ProcessGroupRecord = {
-      record: (pgid) =>
-        Effect.mapError(
-          queue.registerAgentProcess(pgid),
-          (cause) =>
-            new ProcessError({ message: 'Could not record the agent process group', cause }),
-        ),
-      // Logged, never fatal: the run is over by the time this fails, and the
-      // next takeover clears the row after signalling a group already gone.
-      forget: (pgid) =>
-        Effect.catchAll(queue.forgetAgentProcess(pgid), (cause) =>
-          Effect.logWarning('Agent process group could not be forgotten').pipe(
-            Effect.annotateLogs({ pgid, error: describeCause(Cause.fail(cause)) }),
-          ),
-        ),
-    };
-    const mcpClientPath = join(import.meta.dir, '../github/mcp-client.ts');
-    const codexHome =
-      config.codexHome ||
-      // Follows daemon state by default: `~/.lictor/codex` is the path
-      // `codex login` must be run against. Overridden by LICTOR_CODEX_HOME.
-      join(config.stateDir, 'codex');
-    yield* Effect.sync(() => mkdirSync(codexHome, { recursive: true, mode: 0o700 }));
-    const profile = yield* loadProfile(config.codexProfile, codexHome);
-    // Fatal on failure: a review job sent without its procedure would still run,
-    // and improvise the review this skill exists to pin down.
-    const reviewSkillDir = join(codexHome, 'skills', reviewSkillName);
-    const review: ReviewProcedure = yield* installSkills(bundledSkillsDir, codexHome).pipe(
-      Effect.tap((skills) =>
-        Effect.logDebug('Bundled skills installed').pipe(
-          Effect.annotateLogs({ path: join(codexHome, 'skills'), skills: skills.join(', ') }),
+const makeAgentExecutor = Effect.gen(function* () {
+  const config = yield* LictorConfig;
+  const processes = yield* ProcessRunner;
+  const listener = yield* AgentListener;
+  const queue = yield* WorkQueue;
+  /**
+   * Makes the agent's process group findable by whatever daemon owns the
+   * database next. Only Codex gets one: it is the child that runs for minutes
+   * and acts on the subject, and the only one whose second run would repeat
+   * side effects that already landed.
+   */
+  const register: ProcessGroupRecord = {
+    record: (pgid) =>
+      Effect.mapError(
+        queue.registerAgentProcess(pgid),
+        (cause) => new ProcessError({ message: 'Could not record the agent process group', cause }),
+      ),
+    // Logged, never fatal: the run is over by the time this fails, and the
+    // next takeover clears the row after signalling a group already gone.
+    forget: (pgid) =>
+      Effect.catch(queue.forgetAgentProcess(pgid), (cause) =>
+        Effect.logWarning('Agent process group could not be forgotten').pipe(
+          Effect.annotateLogs({ pgid, error: describeCause(Cause.fail(cause)) }),
         ),
       ),
-      Effect.flatMap(() =>
-        Effect.try(() => readFileSync(join(reviewSkillDir, 'SKILL.md'), 'utf8')),
+  };
+  const mcpClientPath = join(import.meta.dir, '../github/mcp-client.ts');
+  const codexHome =
+    config.codexHome ||
+    // Follows daemon state by default: `~/.lictor/codex` is the path
+    // `codex login` must be run against. Overridden by LICTOR_CODEX_HOME.
+    join(config.stateDir, 'codex');
+  yield* Effect.sync(() => mkdirSync(codexHome, { recursive: true, mode: 0o700 }));
+  const profile = yield* loadProfile(config.codexProfile, codexHome);
+  // Fatal on failure: a review job sent without its procedure would still run,
+  // and improvise the review this skill exists to pin down.
+  const reviewSkillDir = join(codexHome, 'skills', reviewSkillName);
+  const review: ReviewProcedure = yield* installSkills(bundledSkillsDir, codexHome).pipe(
+    Effect.tap((skills) =>
+      Effect.logDebug('Bundled skills installed').pipe(
+        Effect.annotateLogs({ path: join(codexHome, 'skills'), skills: skills.join(', ') }),
       ),
-      Effect.map((text) => ({ dir: reviewSkillDir, text: skillBody(text) })),
-      Effect.orDie,
-    );
-    // Beside the database, not in the workspace or TMPDIR that `codex exec`
-    // reports its sandbox as writable. A smaller target, not a boundary.
-    const runsRoot = join(config.stateDir, 'runs');
-    // ! Keyed by pid so a sweep cannot reach a directory another daemon is
-    // ! still writing into. One daemon per state directory is enforced by the
-    // ! queue's ownership claim, but this holds even where that is bypassed:
-    // ! deleting a live run loses a result whose side effects already landed,
-    // ! and reports it as the agent's failure.
-    const runsDir = join(runsRoot, String(process.pid));
-    const schemaPath = join(config.stateDir, 'result-schema.json');
-    yield* Effect.sync(() => {
-      // Our own number can only be our own restart — `bun --watch` replaces the
-      // image in place and keeps the pid — so anything under it is ours to drop.
-      rmSync(runsDir, { recursive: true, force: true });
-      mkdirSync(runsDir, { recursive: true, mode: 0o700 });
-      writeFileSync(schemaPath, resultJsonSchema(), { mode: 0o600 });
-    });
-    yield* sweepDeadRuns(runsRoot);
-    // Operator-authored standing instructions — the one trusted prose in the
-    // prompt, so it is prepended ahead of the untrusted JSON, never inside it.
-    const soulPath = join(config.stateDir, 'SOUL.md');
-    const readSoul = loadPersona(soulPath).pipe(
-      Effect.tap((persona) => warnBrokenPersona(soulPath, persona)),
-      Effect.map((persona) =>
-        persona.state === 'present' ? bounded(persona.text, personaBoundBytes) : '',
-      ),
-    );
+    ),
+    Effect.flatMap(() => Effect.try(() => readFileSync(join(reviewSkillDir, 'SKILL.md'), 'utf8'))),
+    Effect.map((text) => ({ dir: reviewSkillDir, text: skillBody(text) })),
+    Effect.orDie,
+  );
+  // Beside the database, not in the workspace or TMPDIR that `codex exec`
+  // reports its sandbox as writable. A smaller target, not a boundary.
+  const runsRoot = join(config.stateDir, 'runs');
+  // ! Keyed by pid so a sweep cannot reach a directory another daemon is
+  // ! still writing into. One daemon per state directory is enforced by the
+  // ! queue's ownership claim, but this holds even where that is bypassed:
+  // ! deleting a live run loses a result whose side effects already landed,
+  // ! and reports it as the agent's failure.
+  const runsDir = join(runsRoot, String(process.pid));
+  const schemaPath = join(config.stateDir, 'result-schema.json');
+  yield* Effect.sync(() => {
+    // Our own number can only be our own restart — `bun --watch` replaces the
+    // image in place and keeps the pid — so anything under it is ours to drop.
+    rmSync(runsDir, { recursive: true, force: true });
+    mkdirSync(runsDir, { recursive: true, mode: 0o700 });
+    writeFileSync(schemaPath, resultJsonSchema(), { mode: 0o600 });
+  });
+  yield* sweepDeadRuns(runsRoot);
+  // Operator-authored standing instructions — the one trusted prose in the
+  // prompt, so it is prepended ahead of the untrusted JSON, never inside it.
+  const soulPath = join(config.stateDir, 'SOUL.md');
+  const readSoul = loadPersona(soulPath).pipe(
+    Effect.tap((persona) => warnBrokenPersona(soulPath, persona)),
+    Effect.map((persona) =>
+      persona.state === 'present' ? bounded(persona.text, personaBoundBytes) : '',
+    ),
+  );
 
-    const persona = yield* loadPersona(soulPath);
-    yield* warnBrokenPersona(soulPath, persona);
-    if (persona.state === 'present') {
-      yield* Effect.logInfo('Persona loaded').pipe(
-        Effect.annotateLogs({ path: soulPath, bytes: persona.bytes }),
+  const persona = yield* loadPersona(soulPath);
+  yield* warnBrokenPersona(soulPath, persona);
+  if (persona.state === 'present') {
+    yield* Effect.logInfo('Persona loaded').pipe(
+      Effect.annotateLogs({ path: soulPath, bytes: persona.bytes }),
+    );
+    if (persona.bytes > personaBoundBytes) {
+      yield* Effect.logWarning('Persona exceeds the prompt bound and is truncated').pipe(
+        Effect.annotateLogs({ path: soulPath, bytes: persona.bytes, bound: personaBoundBytes }),
       );
-      if (persona.bytes > personaBoundBytes) {
-        yield* Effect.logWarning('Persona exceeds the prompt bound and is truncated').pipe(
-          Effect.annotateLogs({ path: soulPath, bytes: persona.bytes, bound: personaBoundBytes }),
-        );
-      }
-    } else if (persona.state === 'absent') {
-      yield* Effect.logInfo('Persona not configured').pipe(Effect.annotateLogs({ path: soulPath }));
+    }
+  } else if (persona.state === 'absent') {
+    yield* Effect.logInfo('Persona not configured').pipe(Effect.annotateLogs({ path: soulPath }));
+  }
+
+  const execute = (
+    work: WorkItem,
+    workdir = config.agentWorkdir,
+    timeoutMs = config.executorTimeoutMs,
+    jobId?: number,
+    attemptNumber?: number,
+    workerId?: string,
+    grant?: Grant,
+  ) => {
+    if (config.executor === 'disabled') {
+      return Effect.fail(
+        new ExecutorError({ message: 'Agent execution is disabled', retryable: false }),
+      );
     }
 
-    const execute = (
-      work: WorkItem,
-      workdir = config.agentWorkdir,
-      timeoutMs = config.executorTimeoutMs,
-      jobId?: number,
-      attemptNumber?: number,
-      workerId?: string,
-      grant?: Grant,
-    ) => {
-      if (config.executor === 'disabled') {
-        return Effect.fail(
-          new ExecutorError({ message: 'Agent execution is disabled', retryable: false }),
-        );
-      }
+    const budgetMs = Math.min(timeoutMs, config.executorTimeoutMs);
 
-      const budgetMs = Math.min(timeoutMs, config.executorTimeoutMs);
+    const earlier =
+      jobId === undefined || attemptNumber === undefined
+        ? Effect.succeed([] as readonly OperationRecord[])
+        : queue.priorOperations(jobId, attemptNumber);
 
-      const earlier =
-        jobId === undefined || attemptNumber === undefined
-          ? Effect.succeed([] as readonly OperationRecord[])
-          : queue.priorOperations(jobId, attemptNumber);
+    // `park` retires an expired question the sweep has not reached yet.
+    const waiting = Effect.zipWith(
+      queue.pendingQuestion(work.repository, work.subject.kind, work.subject.number),
+      Clock.currentTimeMillis,
+      (question, now) => question?.expiresAt !== undefined && question.expiresAt > now,
+    );
 
-      // `park` retires an expired question the sweep has not reached yet.
-      const waiting = Effect.zipWith(
-        queue.pendingQuestion(work.repository, work.subject.kind, work.subject.number),
-        Clock.currentTimeMillis,
-        (question, now) => question?.expiresAt !== undefined && question.expiresAt > now,
+    const run = (mcpArgs: readonly string[], resultPath: string) =>
+      Effect.flatMap(Effect.all([readSoul, earlier, waiting]), ([soul, prior, questionWaiting]) =>
+        Effect.logInfo('Starting agent process').pipe(
+          Effect.annotateLogs({
+            ...(jobId === undefined ? {} : { job: jobId, attempt: attemptNumber }),
+            timeoutMs: budgetMs,
+          }),
+          Effect.andThen(
+            config.autonomousTokens && jobId !== undefined && attemptNumber !== undefined
+              ? queue.markLaunch(jobId, attemptNumber).pipe(
+                  Effect.mapError(
+                    () =>
+                      new ExecutorError({
+                        message: 'Missing launch reservation',
+                        retryable: false,
+                      }),
+                  ),
+                )
+              : Effect.void,
+          ),
+          Effect.andThen(
+            processes.run({
+              command: [
+                profile.binary,
+                'exec',
+                '--ephemeral',
+                ...(config.autonomousTokens ? ['--json'] : []),
+                '--color',
+                'never',
+                '--model',
+                config.codexModel,
+                ...profile.args,
+                ...mcpArgs,
+                // ! Approvals off, not merely a sandbox: with no human here, any
+                // ! policy that answers auto-approves escalation, and an escalated
+                // ! command runs outside the sandbox. Every knob is pinned here
+                // ! because CODEX_HOME's config.toml supplies whatever is not, and
+                // ! `--sandbox` fixes only the mode — not writable roots or network.
+                '--sandbox',
+                profile.sandbox,
+                '-c',
+                'approval_policy="never"',
+                '-c',
+                'sandbox_workspace_write.network_access=false',
+                '-c',
+                'sandbox_workspace_write.writable_roots=[]',
+                '--output-schema',
+                schemaPath,
+                '-o',
+                resultPath,
+                '--cd',
+                workdir,
+                '-',
+              ],
+              cwd: workdir,
+              input: `${[
+                soul,
+                profile.instructions,
+                buildPrompt(work, grant, config.expectedLogin, review, prior, questionWaiting),
+              ]
+                .filter(Boolean)
+                .join(
+                  '\n\n',
+                )}\n\nReturn only the result object described by the output schema you were given. Keep \`summary\` under 4000 bytes; it is recorded for the operator, not posted, and a longer one is cut. \`artifacts\` lists files you wrote in the workspace for the operator to read after it is deleted, such as a report or a log, by path relative to it; never the repository files you changed. Leave it empty when there are none: each is kept only up to 256 KiB, and symlinks are refused.`,
+              timeoutMs: budgetMs,
+              outputLimitBytes: config.executorOutputBytes,
+              // `codex exec` writes its whole transcript here and names a
+              // permanent failure at the point it happens, so the tail is
+              // the half worth keeping.
+              stderrRetention: 'tail',
+              env: {
+                PATH: [process.env.PATH ?? '/usr/bin:/bin', profile.tools]
+                  .filter(Boolean)
+                  .join(':'),
+                HOME: workdir,
+                LICTOR_AGENT_JOB: '1',
+                LANG: process.env.LANG ?? 'C.UTF-8',
+                CODEX_HOME: codexHome,
+                // Token-free, non-interactive: git must fail fast on a credential
+                // need instead of blocking on a prompt until the executor timeout.
+                GIT_TERMINAL_PROMPT: '0',
+              },
+              register,
+            }),
+          ),
+        ),
       );
 
-      const run = (mcpArgs: readonly string[], resultPath: string) =>
-        Effect.flatMap(Effect.all([readSoul, earlier, waiting]), ([soul, prior, questionWaiting]) =>
-          Effect.logInfo('Starting agent process').pipe(
-            Effect.annotateLogs({
-              ...(jobId === undefined ? {} : { job: jobId, attempt: attemptNumber }),
-              timeoutMs: budgetMs,
-            }),
-            Effect.zipRight(
-              config.autonomousTokens && jobId !== undefined && attemptNumber !== undefined
-                ? queue.markLaunch(jobId, attemptNumber).pipe(
-                    Effect.mapError(
-                      () =>
-                        new ExecutorError({
-                          message: 'Missing launch reservation',
-                          retryable: false,
-                        }),
+    return Effect.acquireUseRelease(
+      // ! `Effect.try`, never `Effect.sync`: a defect passes through the
+      // ! mapError below and the worker's `Effect.either` to the supervisor,
+      // ! which stops the daemon over one job.
+      Effect.try({
+        try: () => mkdtempSync(join(runsDir, 'run-')),
+        catch: (cause) =>
+          new ExecutorError({
+            message: 'Could not create a directory for the agent result',
+            retryable: true,
+            cause,
+          }),
+      }),
+      (runDir) => {
+        const resultPath = join(runDir, 'result.json');
+        return (
+          jobId === undefined || attemptNumber === undefined || workerId === undefined
+            ? run([], resultPath)
+            : Effect.scoped(
+                Effect.flatMap(listener.open(jobId, attemptNumber, workerId), ({ path }) =>
+                  run(
+                    [
+                      '-c',
+                      'mcp_servers.lictor.command="bun"',
+                      '-c',
+                      `mcp_servers.lictor.args=${JSON.stringify([mcpClientPath, path])}`,
+                    ],
+                    resultPath,
+                  ),
+                ),
+              )
+        ).pipe(
+          Effect.tap((result) =>
+            config.autonomousTokens &&
+            jobId !== undefined &&
+            attemptNumber !== undefined &&
+            !result.stdoutTruncated
+              ? queue
+                  .recordUsage(jobId, attemptNumber, result.stdout)
+                  .pipe(
+                    Effect.catch(() =>
+                      Effect.logWarning('No reliable token receipt; blocking descendants'),
                     ),
                   )
-                : Effect.void,
-            ),
-            Effect.zipRight(
-              processes.run({
-                command: [
-                  profile.binary,
-                  'exec',
-                  '--ephemeral',
-                  ...(config.autonomousTokens ? ['--json'] : []),
-                  '--color',
-                  'never',
-                  '--model',
-                  config.codexModel,
-                  ...profile.args,
-                  ...mcpArgs,
-                  // ! Approvals off, not merely a sandbox: with no human here, any
-                  // ! policy that answers auto-approves escalation, and an escalated
-                  // ! command runs outside the sandbox. Every knob is pinned here
-                  // ! because CODEX_HOME's config.toml supplies whatever is not, and
-                  // ! `--sandbox` fixes only the mode — not writable roots or network.
-                  '--sandbox',
-                  profile.sandbox,
-                  '-c',
-                  'approval_policy="never"',
-                  '-c',
-                  'sandbox_workspace_write.network_access=false',
-                  '-c',
-                  'sandbox_workspace_write.writable_roots=[]',
-                  '--output-schema',
-                  schemaPath,
-                  '-o',
-                  resultPath,
-                  '--cd',
-                  workdir,
-                  '-',
-                ],
-                cwd: workdir,
-                input: `${[
-                  soul,
-                  profile.instructions,
-                  buildPrompt(work, grant, config.expectedLogin, review, prior, questionWaiting),
-                ]
-                  .filter(Boolean)
-                  .join(
-                    '\n\n',
-                  )}\n\nReturn only the result object described by the output schema you were given. Keep \`summary\` under 4000 bytes; it is recorded for the operator, not posted, and a longer one is cut. \`artifacts\` lists files you wrote in the workspace for the operator to read after it is deleted, such as a report or a log, by path relative to it; never the repository files you changed. Leave it empty when there are none: each is kept only up to 256 KiB, and symlinks are refused.`,
-                timeoutMs: budgetMs,
-                outputLimitBytes: config.executorOutputBytes,
-                // `codex exec` writes its whole transcript here and names a
-                // permanent failure at the point it happens, so the tail is
-                // the half worth keeping.
-                stderrRetention: 'tail',
-                env: {
-                  PATH: [process.env.PATH ?? '/usr/bin:/bin', profile.tools]
-                    .filter(Boolean)
-                    .join(':'),
-                  HOME: workdir,
-                  LICTOR_AGENT_JOB: '1',
-                  LANG: process.env.LANG ?? 'C.UTF-8',
-                  CODEX_HOME: codexHome,
-                  // Token-free, non-interactive: git must fail fast on a credential
-                  // need instead of blocking on a prompt until the executor timeout.
-                  GIT_TERMINAL_PROMPT: '0',
-                },
-                register,
+              : Effect.void,
+          ),
+          Effect.flatMap((result) =>
+            result.exitCode !== 0
+              ? Effect.fail(exitFailure(result, codexHome, config.executorOutputBytes))
+              : readResult(resultPath, config.executorResultBytes),
+          ),
+          Effect.flatMap((text) =>
+            Effect.try({
+              try: () => JSON.parse(text) as unknown,
+              catch: (cause) =>
+                new ExecutorError({
+                  message: 'Codex returned a malformed result',
+                  retryable: false,
+                  cause,
+                }),
+            }),
+          ),
+          Effect.flatMap(Schema.decodeUnknownEffect(ExecutorResult)),
+          // ! SchemaError renders the rejected value — what Codex wrote — into
+          // ! its message, which the worker's outcome log then carries
+          // ! verbatim. Fixed diagnosis instead, never the SchemaError's own.
+          Effect.catchTag('SchemaError', () =>
+            Effect.fail(
+              new ExecutorError({
+                message: 'Codex returned a result outside the expected schema',
+                retryable: false,
               }),
             ),
           ),
+          Effect.map((value) => ({
+            ...value,
+            summary: bounded(value.summary, 4096),
+            ...(value.artifacts === undefined
+              ? {}
+              : {
+                  artifacts: value.artifacts.slice(0, 50).map((path) => bounded(path, 512)),
+                }),
+          })),
         );
-
-      return Effect.acquireUseRelease(
-        // ! `Effect.try`, never `Effect.sync`: a defect passes through the
-        // ! mapError below and the worker's `Effect.either` to the supervisor,
-        // ! which stops the daemon over one job.
-        Effect.try({
-          try: () => mkdtempSync(join(runsDir, 'run-')),
-          catch: (cause) =>
-            new ExecutorError({
-              message: 'Could not create a directory for the agent result',
+      },
+      // ! Logged, never failed: the agent has run by here, so letting a
+      // ! cleanup error replace the outcome dead-letters — or reruns — work
+      // ! whose side effects already landed.
+      (runDir) =>
+        Effect.try(() => rmSync(runDir, { recursive: true, force: true })).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning('Run directory could not be removed').pipe(
+              Effect.annotateLogs({ path: runDir, error: describeCause(Cause.fail(cause)) }),
+            ),
+          ),
+        ),
+    ).pipe(
+      Effect.mapError((cause) =>
+        cause instanceof ExecutorError
+          ? cause
+          : new ExecutorError({
+              message: cause.message,
               retryable: true,
               cause,
             }),
-        }),
-        (runDir) => {
-          const resultPath = join(runDir, 'result.json');
-          return (
-            jobId === undefined || attemptNumber === undefined || workerId === undefined
-              ? run([], resultPath)
-              : Effect.scoped(
-                  Effect.flatMap(listener.open(jobId, attemptNumber, workerId), ({ path }) =>
-                    run(
-                      [
-                        '-c',
-                        'mcp_servers.lictor.command="bun"',
-                        '-c',
-                        `mcp_servers.lictor.args=${JSON.stringify([mcpClientPath, path])}`,
-                      ],
-                      resultPath,
-                    ),
-                  ),
-                )
-          ).pipe(
-            Effect.tap((result) =>
-              config.autonomousTokens &&
-              jobId !== undefined &&
-              attemptNumber !== undefined &&
-              !result.stdoutTruncated
-                ? queue
-                    .recordUsage(jobId, attemptNumber, result.stdout)
-                    .pipe(
-                      Effect.catchAll(() =>
-                        Effect.logWarning('No reliable token receipt; blocking descendants'),
-                      ),
-                    )
-                : Effect.void,
-            ),
-            Effect.flatMap((result) =>
-              result.exitCode !== 0
-                ? Effect.fail(exitFailure(result, codexHome, config.executorOutputBytes))
-                : readResult(resultPath, config.executorResultBytes),
-            ),
-            Effect.flatMap((text) =>
-              Effect.try({
-                try: () => JSON.parse(text) as unknown,
-                catch: (cause) =>
-                  new ExecutorError({
-                    message: 'Codex returned a malformed result',
-                    retryable: false,
-                    cause,
-                  }),
-              }),
-            ),
-            Effect.flatMap(Schema.decodeUnknown(ExecutorResult)),
-            // ! ParseError renders the rejected value — what Codex wrote — into
-            // ! its message, which the worker's outcome log then carries
-            // ! verbatim. Fixed diagnosis instead, never the ParseError's own.
-            Effect.catchTag('ParseError', () =>
-              Effect.fail(
-                new ExecutorError({
-                  message: 'Codex returned a result outside the expected schema',
-                  retryable: false,
-                }),
-              ),
-            ),
-            Effect.map((value) => ({
-              ...value,
-              summary: bounded(value.summary, 4096),
-              ...(value.artifacts === undefined
-                ? {}
-                : {
-                    artifacts: value.artifacts.slice(0, 50).map((path) => bounded(path, 512)),
-                  }),
-            })),
-          );
-        },
-        // ! Logged, never failed: the agent has run by here, so letting a
-        // ! cleanup error replace the outcome dead-letters — or reruns — work
-        // ! whose side effects already landed.
-        (runDir) =>
-          Effect.try(() => rmSync(runDir, { recursive: true, force: true })).pipe(
-            Effect.catchAll((cause) =>
-              Effect.logWarning('Run directory could not be removed').pipe(
-                Effect.annotateLogs({ path: runDir, error: describeCause(Cause.fail(cause)) }),
-              ),
-            ),
-          ),
-      ).pipe(
-        Effect.mapError((cause) =>
-          cause instanceof ExecutorError
-            ? cause
-            : new ExecutorError({
-                message: cause.message,
-                retryable: true,
-                cause,
-              }),
-        ),
-      );
-    };
+      ),
+    );
+  };
 
-    return { enabled: config.executor !== 'disabled', execute };
-  }),
-  dependencies: [
-    LictorConfig.Default,
-    ProcessRunner.Default,
-    AgentListener.Default,
-    WorkQueue.Default,
-  ],
-}) {}
+  return { enabled: config.executor !== 'disabled', execute };
+});
+export class AgentExecutor extends Context.Service<
+  AgentExecutor,
+  Effect.Success<typeof makeAgentExecutor>
+>()('AgentExecutor') {
+  static readonly layer = Layer.effect(AgentExecutor, makeAgentExecutor);
+}

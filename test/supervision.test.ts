@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { Cause, Effect, Fiber, FiberId } from 'effect';
+import { Cause, Effect, Fiber } from 'effect';
 import { describeCause } from '../src/diagnostics.ts';
 import { type FatalAction, supervisor } from '../src/supervision.ts';
 
@@ -54,9 +54,7 @@ describe('supervisor', () => {
       supervised(
         'test loop',
         'never',
-        Effect.failCause(
-          Cause.sequential(Cause.fail(new Error('refused')), Cause.interrupt(FiberId.none)),
-        ),
+        Effect.failCause(Cause.combine(Cause.fail(new Error('refused')), Cause.interrupt())),
       ),
     );
 
@@ -68,7 +66,7 @@ describe('supervisor', () => {
     [
       'work joins an interrupted child',
       Effect.gen(function* () {
-        const child = yield* Effect.fork(Effect.never);
+        const child = yield* Effect.forkChild(Effect.never);
         yield* Fiber.interrupt(child);
         return yield* Fiber.join(child);
       }),

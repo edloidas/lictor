@@ -1,16 +1,21 @@
-import { type HttpClient, HttpClientRequest } from '@effect/platform';
 import { Clock, Data, Effect, Schema } from 'effect';
+import { HttpClientRequest } from 'effect/http';
 import { bounded, exceeds } from '../bounded.ts';
-import { GitHubClient } from '../github/client.ts';
+import { GitHubClient, type GitHubHttpClient } from '../github/client.ts';
 import type { IgnoreReason, IntakeNote } from '../intake-decision.ts';
 import type { Routing } from '../policy.ts';
 import type { ContextRef, TriggerRecord, WorkItem } from '../work-item.ts';
-import { type NotificationThread, subjectRef, UNMENTIONABLE_REASONS } from './thread.ts';
+import {
+  type NotificationThread,
+  optionalNullable,
+  subjectRef,
+  UNMENTIONABLE_REASONS,
+} from './thread.ts';
 
 /**
  * Every failure this module produces carries this tag. In particular a schema
  * decode failure on a GitHub *response* is wrapped here, never surfaced as a
- * `ParseResult.ParseError`: the delivery worker treats `ParseError` as terminal,
+ * `Schema.SchemaError`: the delivery worker treats `SchemaError` as terminal,
  * and a truncated or changed response body is not a property of the delivery.
  */
 export class NotificationError extends Data.TaggedError('NotificationError')<{
@@ -91,12 +96,12 @@ const User = Schema.Struct({ login: Schema.String });
 const Subject = Schema.Struct({
   title: Schema.String,
   html_url: Schema.String,
-  body: Schema.optionalWith(Schema.String, { nullable: true }),
-  user: Schema.optionalWith(User, { nullable: true }),
+  body: optionalNullable(Schema.String),
+  user: optionalNullable(User),
   created_at: Schema.String,
   updated_at: Schema.String,
   // 'open' | 'closed'. A closed subject ends its thread's live window.
-  state: Schema.optionalWith(Schema.String, { nullable: true }),
+  state: optionalNullable(Schema.String),
 });
 
 /**
@@ -109,17 +114,17 @@ const Review = Schema.Struct({
   id: Schema.Number,
   node_id: Schema.String,
   html_url: Schema.String,
-  body: Schema.optionalWith(Schema.String, { nullable: true }),
-  user: Schema.optionalWith(User, { nullable: true }),
-  submitted_at: Schema.optionalWith(Schema.String, { nullable: true }),
+  body: optionalNullable(Schema.String),
+  user: optionalNullable(User),
+  submitted_at: optionalNullable(Schema.String),
 });
 
 const Comment = Schema.Struct({
   id: Schema.Number,
   node_id: Schema.String,
   html_url: Schema.String,
-  body: Schema.optionalWith(Schema.String, { nullable: true }),
-  user: Schema.optionalWith(User, { nullable: true }),
+  body: optionalNullable(Schema.String),
+  user: optionalNullable(User),
   created_at: Schema.String,
   updated_at: Schema.String,
 });
@@ -133,11 +138,11 @@ const Comment = Schema.Struct({
 const TimelineEvent = Schema.Struct({
   id: Schema.Number,
   event: Schema.String,
-  actor: Schema.optionalWith(User, { nullable: true }),
+  actor: optionalNullable(User),
   assigner: Schema.optional(Schema.NullOr(User)),
-  assignee: Schema.optionalWith(User, { nullable: true }),
-  review_requester: Schema.optionalWith(User, { nullable: true }),
-  requested_reviewer: Schema.optionalWith(User, { nullable: true }),
+  assignee: optionalNullable(User),
+  review_requester: optionalNullable(User),
+  requested_reviewer: optionalNullable(User),
   created_at: Schema.String,
 });
 
@@ -232,7 +237,7 @@ const mentionPattern = (login: string): RegExp => {
 };
 
 const mentions = (body: string, login: string): Effect.Effect<boolean, NotificationError> =>
-  // A throw inside `Effect.gen` is a defect that `catchAll` never sees, and a
+  // A throw inside `Effect.gen` is a defect that `Effect.catch` never sees, and a
   // trusted sender's prose is still prose nobody here wrote.
   Effect.try({
     try: () => mentionPattern(login).test(addressable(body)),
@@ -242,7 +247,7 @@ const mentions = (body: string, login: string): Effect.Effect<boolean, Notificat
 // Generic over the client's error channel: the authenticated client can also
 // fail resolving the credential, and a narrower type forces a cast at the only
 // call site that has one.
-type Authenticated<E> = HttpClient.HttpClient.With<E>;
+type Authenticated<E> = GitHubHttpClient<E>;
 
 const fetchResponse = <E>(
   client: Authenticated<E>,
@@ -278,7 +283,7 @@ const readJson = (
   );
 
 const decodeJson = <A, I>(
-  schema: Schema.Schema<A, I>,
+  schema: Schema.Codec<A, I>,
   value: unknown,
   label: string,
 ): Effect.Effect<A, NotificationError> =>
@@ -325,7 +330,7 @@ const lastPage = (link: string | undefined): number | undefined => {
 const readPage = <A, I, E>(
   client: Authenticated<E>,
   path: string,
-  element: Schema.Schema<A, I>,
+  element: Schema.Codec<A, I>,
   page: number,
   since: number | undefined,
 ) =>
@@ -357,7 +362,7 @@ const readPage = <A, I, E>(
 const fetchNewestFirst = <A, I, E>(
   client: Authenticated<E>,
   path: string,
-  element: Schema.Schema<A, I>,
+  element: Schema.Codec<A, I>,
   since: number | undefined,
 ): Effect.Effect<readonly A[], NotificationError> =>
   Effect.gen(function* () {
@@ -464,26 +469,22 @@ const fetchTriggeringEvent = <E>(
 
 const EditNode = Schema.Struct({
   id: Schema.String,
-  editor: Schema.optionalWith(User, { nullable: true }),
-  lastEditedAt: Schema.optionalWith(Schema.String, { nullable: true }),
+  editor: optionalNullable(User),
+  lastEditedAt: optionalNullable(Schema.String),
 });
 
 const EditsResponse = Schema.Struct({
-  data: Schema.optionalWith(
+  data: optionalNullable(
     Schema.Struct({
-      nodes: Schema.optionalWith(Schema.Array(Schema.NullOr(EditNode)), { nullable: true }),
-      repository: Schema.optionalWith(
+      nodes: optionalNullable(Schema.Array(Schema.NullOr(EditNode))),
+      repository: optionalNullable(
         Schema.Struct({
-          issueOrPullRequest: Schema.optionalWith(EditNode, { nullable: true }),
+          issueOrPullRequest: optionalNullable(EditNode),
         }),
-        { nullable: true },
       ),
     }),
-    { nullable: true },
   ),
-  errors: Schema.optionalWith(Schema.Array(Schema.Struct({ message: Schema.String })), {
-    nullable: true,
-  }),
+  errors: optionalNullable(Schema.Array(Schema.Struct({ message: Schema.String }))),
 });
 
 const EDITS_QUERY =
@@ -561,7 +562,7 @@ const fetchEditsPage = <E>(
       },
     };
     const response = yield* client
-      .execute(HttpClientRequest.bodyUnsafeJson(HttpClientRequest.post(path), body))
+      .execute(HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post(path), body))
       .pipe(
         Effect.mapError(
           (cause) =>

@@ -1,14 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import {
-  Effect,
-  Layer,
-  Logger,
-  type LogLevel,
-  Redacted,
-  Runtime,
-  TestClock,
-  TestContext,
-} from 'effect';
+import { Effect, Layer, Logger, type LogLevel, Redacted, References } from 'effect';
+import { TestClock } from 'effect/testing';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { ControlPlane } from '../src/control/control-plane.ts';
 import { AgentExecutor, ExecutorError } from '../src/executor/agent-executor.ts';
@@ -63,28 +55,27 @@ const approvedWork: WorkItem = {
 };
 
 type LogLine = {
-  readonly level: LogLevel.LogLevel['label'];
+  readonly level: LogLevel.LogLevel;
   readonly message: string;
   readonly annotations: Record<string, unknown>;
 };
 
 const capture = (lines: LogLine[]) =>
-  Logger.replace(
-    Logger.defaultLogger,
-    Logger.make<unknown, void>(({ annotations, logLevel, message }) => {
+  Logger.layer([
+    Logger.make<unknown, void>(({ fiber, logLevel, message }) => {
       lines.push({
-        level: logLevel.label,
+        level: logLevel,
         message: String(message),
-        annotations: Object.fromEntries(annotations),
+        annotations: fiber.getRef(References.CurrentLogAnnotations),
       });
     }),
-  );
+  ]);
 
 const annotationsOf = (lines: readonly LogLine[], message: string) =>
   lines.find((line) => line.message === message)?.annotations;
 
 const config = (maxAttempts = 3) =>
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
     trustedSenders: ['edloidas'],
@@ -121,11 +112,11 @@ type PolicyOverrides = {
  * Driven through a captured runtime because the executor stub runs inside the
  * worker's own fiber, where the test has no other way to reach the queue.
  */
-const publishing = (queue: InstanceType<typeof WorkQueue>, jobId: number) =>
+const publishing = (queue: typeof WorkQueue.Service, jobId: number) =>
   Effect.map(
-    Effect.runtime<never>(),
+    Effect.context<never>(),
     (runtime) => () =>
-      Runtime.runSync(runtime)(
+      Effect.runSyncWith(runtime)(
         Effect.ignore(
           queue.recordAudit({
             jobId,
@@ -140,21 +131,19 @@ const publishing = (queue: InstanceType<typeof WorkQueue>, jobId: number) =>
 
 const run = <A, E>(
   effect: Effect.Effect<A, E, Worker | WorkQueue | CredentialHealth | ControlPlane>,
-  execute: InstanceType<typeof AgentExecutor>['execute'],
+  execute: (typeof AgentExecutor.Service)['execute'],
   maxAttempts = 3,
   enabled = true,
-  createWorkspace?: InstanceType<typeof RepositoryWorkspace>['acquire'],
+  createWorkspace?: (typeof RepositoryWorkspace.Service)['acquire'],
   policyOverrides: PolicyOverrides = {},
-  workspace: Partial<
-    Pick<InstanceType<typeof RepositoryWorkspace>, 'release' | 'collectArtifacts'>
-  > = {},
+  workspace: Partial<Pick<typeof RepositoryWorkspace.Service, 'release' | 'collectArtifacts'>> = {},
 ) => {
   const ConfigLive = Layer.succeed(LictorConfig, config(maxAttempts));
-  const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-  const ExecutorLive = Layer.succeed(AgentExecutor, AgentExecutor.make({ enabled, execute }));
+  const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
+  const ExecutorLive = Layer.succeed(AgentExecutor, AgentExecutor.of({ enabled, execute }));
   const PolicyLive = Layer.succeed(
     Policy,
-    Policy.make({
+    Policy.of({
       completedRetentionDays: 30,
       failedRetentionDays: 90,
       maxQueueDepth: 1000,
@@ -188,22 +177,22 @@ const run = <A, E>(
   );
   const WorkspaceLive = Layer.succeed(
     RepositoryWorkspace,
-    RepositoryWorkspace.make({
+    RepositoryWorkspace.of({
       acquire: createWorkspace ?? (() => Effect.succeed({ path: '/tmp/lictor-job' })),
       release: workspace.release ?? (() => Effect.void),
       sweep: () => Effect.void,
       collectArtifacts: workspace.collectArtifacts ?? (() => Effect.succeed([])),
     }),
   );
-  const HealthLive = CredentialHealth.Default;
-  const WorkerLive = Worker.DefaultWithoutDependencies.pipe(
+  const HealthLive = CredentialHealth.layer;
+  const WorkerLive = Worker.layer.pipe(
     Layer.provide(
       Layer.mergeAll(ConfigLive, QueueLive, ExecutorLive, PolicyLive, WorkspaceLive, HealthLive),
     ),
   );
   // The operator's side of the same queue, so a test can approve a job and then
   // run it under a policy edited in between.
-  const PlaneLive = ControlPlane.DefaultWithoutDependencies.pipe(
+  const PlaneLive = ControlPlane.layer.pipe(
     Layer.provide(Layer.mergeAll(ConfigLive, QueueLive, PolicyLive, HealthLive)),
   );
 
@@ -572,7 +561,7 @@ describe('Worker.runOnce grants', () => {
         yield* TestClock.adjust('150 millis');
         yield* worker.runOnce;
         return yield* queue.job(jobId);
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
       () => {
         executions += 1;
         return Effect.fail(new ExecutorError({ message: 'temporary', retryable: true }));
@@ -954,7 +943,7 @@ describe('Worker.runOnce', () => {
         const queue = yield* WorkQueue;
         const { jobId } = yield* queue.enqueue(work);
         const before = yield* queue.job(jobId);
-        const parked = yield* Effect.either(
+        const parked = yield* Effect.result(
           queue.park({
             jobId,
             attemptNumber: 7,
@@ -971,7 +960,7 @@ describe('Worker.runOnce', () => {
       () => Effect.succeed({ status: 'completed', summary: 'done' }),
     );
 
-    expect(result.parked._tag).toBe('Left');
+    expect(result.parked._tag).toBe('Failure');
     expect(result.job?.questionId).toBeUndefined();
     expect(result.job?.questionAnswerers).toBeUndefined();
     // Nothing moved: the same row the fence found, not one partly rewritten.
@@ -999,7 +988,7 @@ describe('Worker.runOnce', () => {
         const worker = yield* Worker;
         const worked = yield* worker.runOnce;
         return { worked, job: yield* queue.job(jobId) };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
       (item) => {
         executed.push(item.deliveryId);
         return Effect.succeed({ status: 'completed', summary: 'done' });
@@ -1128,7 +1117,7 @@ describe('Worker.runOnce', () => {
         const worker = yield* Worker;
         const worked = yield* worker.runOnce;
         return { worked, counts: yield* queue.counts, job: yield* queue.job(jobId) };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
       () => Effect.die('the executor must not run'),
       3,
       true,
@@ -1204,7 +1193,7 @@ describe('Worker.runOnce', () => {
         yield* TestClock.adjust('150 millis');
         const second = yield* worker.runOnce;
         return { second, counts: yield* queue.counts, job: yield* queue.job(jobId) };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
       () => {
         executions += 1;
         return Effect.fail(new ExecutorError({ message: 'temporary', retryable: true }));
@@ -1238,7 +1227,7 @@ describe('Worker.runOnce', () => {
         yield* queue.retry(jobId);
         yield* worker.runOnce;
         return { exhausted, job: yield* queue.job(jobId) };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
       () => {
         executions += 1;
         return Effect.fail(new ExecutorError({ message: 'temporary', retryable: true }));
@@ -1301,7 +1290,7 @@ describe('Worker.runOnce', () => {
         yield* worker.runOnce;
         yield* TestClock.adjust('250 millis');
         return { reclaimed: yield* queue.claim, counts: yield* queue.counts };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
       () => Effect.die('the executor must not run'),
       3,
       true,
@@ -1326,7 +1315,7 @@ describe('Worker.runOnce', () => {
         yield* worker.runOnce;
         yield* TestClock.adjust('250 millis');
         return yield* queue.claim;
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
       () => Effect.die('the executor must not run'),
       3,
       true,
@@ -1344,7 +1333,7 @@ describe('Worker.runOnce', () => {
   // reviewing a PR requires reviewing its tree. `refs/pull/<n>/head` resolves
   // from the base repository, so it works for fork PRs too.
   it('clones a pull-request job at refs/pull/<n>/head', async () => {
-    const acquireCalls: Parameters<InstanceType<typeof RepositoryWorkspace>['acquire']>[0][] = [];
+    const acquireCalls: Parameters<(typeof RepositoryWorkspace.Service)['acquire']>[0][] = [];
     await run(
       Effect.gen(function* () {
         const queue = yield* WorkQueue;
@@ -1366,7 +1355,7 @@ describe('Worker.runOnce', () => {
   });
 
   it('passes no ref for an issue job', async () => {
-    const acquireCalls: Parameters<InstanceType<typeof RepositoryWorkspace>['acquire']>[0][] = [];
+    const acquireCalls: Parameters<(typeof RepositoryWorkspace.Service)['acquire']>[0][] = [];
     await run(
       Effect.gen(function* () {
         const queue = yield* WorkQueue;
@@ -1390,7 +1379,7 @@ describe('Worker.runOnce', () => {
   // A branch a previous interaction created wins over the PR head: continuing
   // her own work beats re-reading a head that may have moved.
   it('clones at the branch a prior interaction on this subject created', async () => {
-    const acquireCalls: Parameters<InstanceType<typeof RepositoryWorkspace>['acquire']>[0][] = [];
+    const acquireCalls: Parameters<(typeof RepositoryWorkspace.Service)['acquire']>[0][] = [];
     await run(
       Effect.gen(function* () {
         const queue = yield* WorkQueue;
@@ -1419,7 +1408,7 @@ describe('Worker.runOnce', () => {
 
 describe('Worker.runOnce observability', () => {
   const observe = (
-    execute: InstanceType<typeof AgentExecutor>['execute'],
+    execute: (typeof AgentExecutor.Service)['execute'],
     items: readonly WorkItem[] = [work],
   ) => {
     const logs: LogLine[] = [];
@@ -1499,7 +1488,7 @@ describe('Worker.runOnce observability', () => {
   it('reports the elapsed time when the executor itself fails', async () => {
     const { logs } = await observe(() =>
       Effect.sleep('30 millis').pipe(
-        Effect.zipRight(Effect.fail(new ExecutorError({ message: 'temporary', retryable: true }))),
+        Effect.andThen(Effect.fail(new ExecutorError({ message: 'temporary', retryable: true }))),
       ),
     );
 
@@ -1639,13 +1628,13 @@ describe('Worker.runOnce workspace lifetime', () => {
    * before the workspace went.
    */
   const lifetime = (
-    execute: InstanceType<typeof AgentExecutor>['execute'],
-    collectArtifacts: InstanceType<typeof RepositoryWorkspace>['collectArtifacts'] = () =>
+    execute: (typeof AgentExecutor.Service)['execute'],
+    collectArtifacts: (typeof RepositoryWorkspace.Service)['collectArtifacts'] = () =>
       Effect.succeed([]),
     events: string[] = [],
   ) => {
     const releases: Release[] = [];
-    let counts: InstanceType<typeof WorkQueue>['counts'] | undefined;
+    let counts: (typeof WorkQueue.Service)['counts'] | undefined;
     return run(
       Effect.gen(function* () {
         const queue = yield* WorkQueue;

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'bun:test';
-import { Effect, Either } from 'effect';
+import { Effect, Result } from 'effect';
 import { decodeThreads, deliveryIdFor, subjectRef } from '../src/notifications/thread.ts';
 
-const decode = (input: unknown) => Effect.runSync(Effect.either(decodeThreads(input)));
+const decode = (input: unknown) => Effect.runSync(Effect.result(decodeThreads(input)));
 
 type ThreadOverrides = {
   id?: string;
@@ -37,7 +37,7 @@ const thread = (overrides: ThreadOverrides = {}) => ({
 
 describe('decodeThreads', () => {
   it('decodes a full thread', () => {
-    expect(Either.getOrThrow(decode([thread()]))).toEqual([thread()]);
+    expect(Result.getOrThrow(decode([thread()]))).toEqual([thread()]);
   });
 
   it('reads an explicit null as absent for nullable fields', () => {
@@ -47,23 +47,21 @@ describe('decodeThreads', () => {
       subject: { ...thread().subject, latest_comment_url: null },
     };
 
-    expect(Either.getOrThrow(decode([input]))).toEqual([
-      {
-        ...thread(),
-        last_read_at: undefined,
-        subject: { ...thread().subject, latest_comment_url: undefined },
-      },
+    const { last_read_at: _, subject, ...expected } = thread();
+    const { latest_comment_url: _url, ...expectedSubject } = subject;
+    expect(Result.getOrThrow(decode([input]))).toStrictEqual([
+      { ...expected, subject: expectedSubject },
     ]);
   });
 
   it('accepts an unknown subject type without failing', () => {
     const input = thread({ subject: { ...thread().subject, type: 'CheckSuite' } });
 
-    expect(Either.getOrThrow(decode([input]))[0]?.subject.type).toBe('CheckSuite');
+    expect(Result.getOrThrow(decode([input]))[0]?.subject.type).toBe('CheckSuite');
   });
 
   it('fails when a named field has the wrong type', () => {
-    expect(Either.isLeft(decode([{ ...thread(), id: 14567 }]))).toBe(true);
+    expect(Result.isFailure(decode([{ ...thread(), id: 14567 }]))).toBe(true);
   });
 });
 

@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { Effect, Layer, Logger, type LogLevel, Redacted, Ref } from 'effect';
+import { Effect, Layer, Logger, type LogLevel, Redacted, Ref, References } from 'effect';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { AgentListener } from '../src/control/agent-listener.ts';
 import { AgentExecutor, buildPrompt } from '../src/executor/agent-executor.ts';
@@ -61,7 +61,7 @@ afterAll(() => {
 });
 
 const config = (executor: 'codex' | 'disabled', databasePath: string) =>
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
     trustedSenders: ['edloidas'],
@@ -88,22 +88,21 @@ const config = (executor: 'codex' | 'disabled', databasePath: string) =>
   });
 
 type LogLine = {
-  readonly level: LogLevel.LogLevel['label'];
+  readonly level: LogLevel.LogLevel;
   readonly message: string;
   readonly annotations: Record<string, unknown>;
 };
 
 const capturedLogger = (lines: LogLine[]) =>
-  Logger.replace(
-    Logger.defaultLogger,
-    Logger.make<unknown, void>(({ annotations, logLevel, message }) => {
+  Logger.layer([
+    Logger.make<unknown, void>(({ fiber, logLevel, message }) => {
       lines.push({
-        level: logLevel.label,
+        level: logLevel,
         message: String(message),
-        annotations: Object.fromEntries(annotations),
+        annotations: fiber.getRef(References.CurrentLogAnnotations),
       });
     }),
-  );
+  ]);
 
 /** Drops annotations so a whole run can be asserted as an exhaustive sequence. */
 const sequence = (lines: readonly LogLine[]) =>
@@ -135,7 +134,7 @@ const exited = (overrides: Partial<ProcessResult> = {}): ProcessResult => ({
 
 /** A Codex that writes `result` where it was told to, then exits cleanly. */
 const writingRunner = (result: string, observe: (request: ProcessRequest) => void = () => {}) =>
-  ProcessRunner.make({
+  ProcessRunner.of({
     run: (request) =>
       Effect.sync(() => {
         observe(request);
@@ -159,7 +158,7 @@ type OpenCall = {
  * open; the executor passes only the returned path through to the agent's argv.
  */
 const recordingListener = (calls: OpenCall[]) =>
-  AgentListener.make({
+  AgentListener.of({
     open: (jobId, attemptNumber, workerId) =>
       Effect.sync(() => {
         calls.push({ jobId, attemptNumber, workerId });
@@ -169,20 +168,20 @@ const recordingListener = (calls: OpenCall[]) =>
 
 const runWith = <A, E>(
   effect: Effect.Effect<A, E, AgentExecutor>,
-  runner: InstanceType<typeof ProcessRunner>,
+  runner: typeof ProcessRunner.Service,
   executor: 'codex' | 'disabled' = 'codex',
   databasePath = tempStatePath(),
   logger: Layer.Layer<never> = Layer.empty,
-  listener: InstanceType<typeof AgentListener> = recordingListener([]),
+  listener: typeof AgentListener.Service = recordingListener([]),
 ) =>
   Effect.runPromise(
     effect.pipe(
-      Effect.provide(AgentExecutor.DefaultWithoutDependencies),
+      Effect.provide(AgentExecutor.layer),
       Effect.provideService(ProcessRunner, runner),
       Effect.provideService(AgentListener, listener),
       // Real, not stubbed: it owns the table the agent's process group is
       // recorded in, and a stub would not prove the executor writes to it.
-      Effect.provide(WorkQueue.DefaultWithoutDependencies),
+      Effect.provide(WorkQueue.layer),
       Effect.provideService(LictorConfig, config(executor, databasePath)),
       Effect.provide(logger),
     ),
@@ -211,7 +210,7 @@ const captureInput = (
 const failWith = (stderr: string, databasePath = tempStatePath(), stderrTruncated = false) =>
   runWith(
     Effect.flatMap(AgentExecutor, (agent) => Effect.flip(agent.execute(work))),
-    ProcessRunner.make({
+    ProcessRunner.of({
       run: () => Effect.succeed(exited({ exitCode: 1, stderr, stderrTruncated })),
     }),
     'codex',
@@ -793,7 +792,7 @@ echo '${completedResult}' > "$2"
       );
       const dirs = ['a', 'b'].map((name) => join(root, name));
       for (const dir of dirs) mkdirSync(dir);
-      const cfg = LictorConfig.make({
+      const cfg = LictorConfig.of({
         ...config('codex', db),
         codexProfile: {
           binary,
@@ -810,10 +809,10 @@ echo '${completedResult}' > "$2"
             { concurrency: 2 },
           ),
         ).pipe(
-          Effect.provide(AgentExecutor.DefaultWithoutDependencies),
-          Effect.provide(ProcessRunner.Default),
+          Effect.provide(AgentExecutor.layer),
+          Effect.provide(ProcessRunner.layer),
           Effect.provideService(AgentListener, recordingListener([])),
-          Effect.provide(WorkQueue.DefaultWithoutDependencies),
+          Effect.provide(WorkQueue.layer),
           Effect.provideService(LictorConfig, cfg),
         ),
       );
@@ -893,8 +892,8 @@ echo '${completedResult}' > "$2"
 
     expect(input?.startsWith('You are handling a trusted GitHub interaction.')).toBe(true);
     expect(sequence(logs)).toEqual([
-      { level: 'INFO', message: 'Persona not configured' },
-      { level: 'INFO', message: 'Starting agent process' },
+      { level: 'Info', message: 'Persona not configured' },
+      { level: 'Info', message: 'Starting agent process' },
     ]);
   });
 
@@ -908,9 +907,9 @@ echo '${completedResult}' > "$2"
     expect(input?.startsWith('You are handling a trusted GitHub interaction.')).toBe(true);
     // Once from the startup probe, once from the job: the broken state is worth repeating.
     expect(sequence(logs)).toEqual([
-      { level: 'WARN', message: 'Persona symlink is dangling' },
-      { level: 'WARN', message: 'Persona symlink is dangling' },
-      { level: 'INFO', message: 'Starting agent process' },
+      { level: 'Warn', message: 'Persona symlink is dangling' },
+      { level: 'Warn', message: 'Persona symlink is dangling' },
+      { level: 'Info', message: 'Starting agent process' },
     ]);
   });
 
@@ -924,9 +923,9 @@ echo '${completedResult}' > "$2"
 
     expect(input?.startsWith(`${'a'.repeat(bound)}\n\nYou are handling`)).toBe(true);
     expect(sequence(logs)).toEqual([
-      { level: 'INFO', message: 'Persona loaded' },
-      { level: 'WARN', message: 'Persona exceeds the prompt bound and is truncated' },
-      { level: 'INFO', message: 'Starting agent process' },
+      { level: 'Info', message: 'Persona loaded' },
+      { level: 'Warn', message: 'Persona exceeds the prompt bound and is truncated' },
+      { level: 'Info', message: 'Starting agent process' },
     ]);
   });
 
@@ -940,8 +939,8 @@ echo '${completedResult}' > "$2"
 
     expect(input?.startsWith(`${'a'.repeat(bound)}\n\nYou are handling`)).toBe(true);
     expect(sequence(logs)).toEqual([
-      { level: 'INFO', message: 'Persona loaded' },
-      { level: 'INFO', message: 'Starting agent process' },
+      { level: 'Info', message: 'Persona loaded' },
+      { level: 'Info', message: 'Starting agent process' },
     ]);
   });
 
@@ -954,9 +953,9 @@ echo '${completedResult}' > "$2"
 
     expect(input?.startsWith('You are handling a trusted GitHub interaction.')).toBe(true);
     expect(sequence(logs)).toEqual([
-      { level: 'WARN', message: 'Persona could not be read' },
-      { level: 'WARN', message: 'Persona could not be read' },
-      { level: 'INFO', message: 'Starting agent process' },
+      { level: 'Warn', message: 'Persona could not be read' },
+      { level: 'Warn', message: 'Persona could not be read' },
+      { level: 'Info', message: 'Starting agent process' },
     ]);
   });
 
@@ -1019,7 +1018,7 @@ echo '${completedResult}' > "$2"
           return jobId;
         }),
       ).pipe(
-        Effect.provide(WorkQueue.DefaultWithoutDependencies),
+        Effect.provide(WorkQueue.layer),
         Effect.provideService(LictorConfig, config('codex', databasePath)),
       ),
     );
@@ -1073,7 +1072,7 @@ echo '${completedResult}' > "$2"
           }
         }),
       ).pipe(
-        Effect.provide(WorkQueue.DefaultWithoutDependencies),
+        Effect.provide(WorkQueue.layer),
         Effect.provideService(LictorConfig, config('codex', databasePath)),
       ),
     );
@@ -1101,10 +1100,10 @@ echo '${completedResult}' > "$2"
     const request = await Effect.runPromise(
       Effect.gen(function* () {
         const observed = yield* Ref.make<ProcessRequest | undefined>(undefined);
-        const runner = ProcessRunner.make({
+        const runner = ProcessRunner.of({
           run: (input) =>
             Ref.set(observed, input).pipe(
-              Effect.zipRight(
+              Effect.andThen(
                 Effect.sync(() => {
                   // The excess field is what proves the decode ran: it is
                   // stripped only by the schema, so handing the file's contents
@@ -1189,16 +1188,16 @@ echo '${completedResult}' > "$2"
       readFileSync(join(stateDirOf(statePath), 'result-schema.json'), 'utf8'),
     ) as Record<string, unknown>;
 
-    expect(schema.type).toBe('object');
-    expect(schema.additionalProperties).toBe(false);
-    expect(schema.$schema).toBeUndefined();
-    expect(Object.keys(schema.properties as object).sort()).toEqual([
-      'artifacts',
-      'status',
-      'summary',
-    ]);
-    // `artifacts` is optional in the decoder and required here.
-    expect((schema.required as string[]).sort()).toEqual(['artifacts', 'status', 'summary']);
+    expect(schema).toEqual({
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['completed', 'needs_input', 'rejected', 'failed'] },
+        summary: { type: 'string' },
+        artifacts: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['status', 'summary', 'artifacts'],
+      additionalProperties: false,
+    });
   });
 
   // A state directory each: sharing one lets the second executor's startup sweep
@@ -1213,9 +1212,9 @@ echo '${completedResult}' > "$2"
     };
 
     const result = await runWith(
-      Effect.flatMap(AgentExecutor, (agent) => Effect.either(agent.execute(work))),
+      Effect.flatMap(AgentExecutor, (agent) => Effect.result(agent.execute(work))),
       fails
-        ? ProcessRunner.make({
+        ? ProcessRunner.of({
             run: (request) =>
               Effect.sync(() => {
                 remember(request);
@@ -1227,7 +1226,7 @@ echo '${completedResult}' > "$2"
       tempStatePath(),
     );
 
-    expect(result._tag).toBe(fails ? 'Left' : 'Right');
+    expect(result._tag).toBe(fails ? 'Failure' : 'Success');
     expect(paths).toHaveLength(1);
     expect(existsSync(dirname(paths[0] as string))).toBe(false);
   });
@@ -1239,7 +1238,7 @@ echo '${completedResult}' > "$2"
     const error = await runWith(
       Effect.flatMap(AgentExecutor, (agent) =>
         Effect.flip(
-          Effect.zipRight(
+          Effect.andThen(
             Effect.sync(() =>
               rmSync(join(stateDirOf(statePath), 'runs'), { recursive: true, force: true }),
             ),
@@ -1266,7 +1265,7 @@ echo '${completedResult}' > "$2"
     try {
       const result = await runWith(
         Effect.flatMap(AgentExecutor, (agent) => agent.execute(work)),
-        ProcessRunner.make({
+        ProcessRunner.of({
           run: (request) =>
             Effect.sync(() => {
               const resultPath = resultPathOf(request.command);
@@ -1398,7 +1397,7 @@ echo '${completedResult}' > "$2"
   });
 
   it('maps a nonzero Codex exit to a retryable executor failure', async () => {
-    const runner = ProcessRunner.make({
+    const runner = ProcessRunner.of({
       run: () =>
         Effect.succeed({
           exitCode: 2,
@@ -1489,7 +1488,7 @@ echo '${completedResult}' > "$2"
   });
 
   it('fails permanently without spawning when execution is disabled', async () => {
-    const runner = ProcessRunner.make({ run: () => Effect.die('must not spawn') });
+    const runner = ProcessRunner.of({ run: () => Effect.die('must not spawn') });
 
     const error = await runWith(
       Effect.gen(function* () {
@@ -1506,7 +1505,7 @@ echo '${completedResult}' > "$2"
   it('rejects a malformed result without exposing stderr', async () => {
     const error = await runWith(
       Effect.flatMap(AgentExecutor, (agent) => Effect.flip(agent.execute(work))),
-      ProcessRunner.make({
+      ProcessRunner.of({
         run: (request) =>
           Effect.sync(() => {
             writeFileSync(resultPathOf(request.command), 'not-json');
@@ -1526,7 +1525,7 @@ echo '${completedResult}' > "$2"
   ])('reports %s as a clean exit that produced nothing', async (_case, written) => {
     const error = await runWith(
       Effect.flatMap(AgentExecutor, (agent) => Effect.flip(agent.execute(work))),
-      ProcessRunner.make({
+      ProcessRunner.of({
         run: (request) =>
           Effect.sync(() => {
             const path = resultPathOf(request.command);
@@ -1548,7 +1547,7 @@ echo '${completedResult}' > "$2"
   it('retries when the result is there but cannot be read back', async () => {
     const error = await runWith(
       Effect.flatMap(AgentExecutor, (agent) => Effect.flip(agent.execute(work))),
-      ProcessRunner.make({
+      ProcessRunner.of({
         run: (request) =>
           Effect.sync(() => {
             // Rests on a directory reporting a non-zero size; one reporting 0
@@ -1570,7 +1569,7 @@ echo '${completedResult}' > "$2"
   it('accepts a result written alongside a stdout that hit the output budget', async () => {
     const result = await runWith(
       Effect.flatMap(AgentExecutor, (agent) => agent.execute(work)),
-      ProcessRunner.make({
+      ProcessRunner.of({
         run: (request) =>
           Effect.sync(() => {
             writeFileSync(resultPathOf(request.command), completedResult);
@@ -1613,6 +1612,7 @@ echo '${completedResult}' > "$2"
       retryable: false,
       message: 'Codex returned a result outside the expected schema',
     });
+    expect(error.cause).toBeUndefined();
     expect(String(error)).not.toContain('root:x:0:0:leaked');
   });
 
@@ -1660,9 +1660,9 @@ echo '${completedResult}' > "$2"
 
     await runWith(
       Effect.flatMap(AgentExecutor, (agent) => agent.execute(work)),
-      ProcessRunner.make({
+      ProcessRunner.of({
         run: (request) =>
-          Effect.zipRight(
+          Effect.andThen(
             request.register?.record(4242) ?? Effect.void,
             Effect.sync(() => {
               whileRunning = groups();
@@ -1670,7 +1670,7 @@ echo '${completedResult}' > "$2"
               return exited();
             }),
           ).pipe(
-            Effect.zipLeft(request.register?.forget(4242) ?? Effect.void),
+            Effect.tap(() => request.register?.forget(4242) ?? Effect.void),
             // Read before the queue's scope closes: its release clears this
             // owner's rows unconditionally, so past it a `forget` that deleted
             // nothing leaves the table empty just the same.

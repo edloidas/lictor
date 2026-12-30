@@ -14,7 +14,7 @@ type SeenIdentity = {
 };
 
 const send = (path: string, line: string) =>
-  Effect.async<string, Error>((resume) => {
+  Effect.callback<string, Error>((resume) => {
     let output = '';
     Bun.connect({
       unix: path,
@@ -42,7 +42,7 @@ const send = (path: string, line: string) =>
  * what makes the split likely rather than certain.
  */
 const sendChunks = (path: string, chunks: readonly (string | Buffer)[]) =>
-  Effect.async<string, Error>((resume) => {
+  Effect.callback<string, Error>((resume) => {
     let output = '';
     Bun.connect({
       unix: path,
@@ -67,7 +67,7 @@ const sendChunks = (path: string, chunks: readonly (string | Buffer)[]) =>
   });
 
 const config = (stateDir: string, executor: 'codex' | 'disabled' = 'codex') =>
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
     trustedSenders: [],
@@ -99,7 +99,7 @@ const config = (stateDir: string, executor: 'codex' | 'disabled' = 'codex') =>
 const recordingBroker = (seen: SeenIdentity[], delayMs = 0) =>
   Layer.succeed(
     CapabilityBroker,
-    CapabilityBroker.make({
+    CapabilityBroker.of({
       callTool: () => Effect.die('unused'),
       listTools: [],
       handleMcp: ((
@@ -125,7 +125,7 @@ describe('agent listener', () => {
   it('answers capability requests and binds identity to the listener, not the request', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
     const seen: SeenIdentity[] = [];
-    const ListenerLive = AgentListener.DefaultWithoutDependencies.pipe(
+    const ListenerLive = AgentListener.layer.pipe(
       Layer.provide(
         Layer.merge(Layer.succeed(LictorConfig, config(stateDir)), recordingBroker(seen)),
       ),
@@ -191,7 +191,7 @@ describe('agent listener', () => {
   it('dispatches one request per line even when the write arrives in several chunks', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
     const seen: SeenIdentity[] = [];
-    const ListenerLive = AgentListener.DefaultWithoutDependencies.pipe(
+    const ListenerLive = AgentListener.layer.pipe(
       Layer.provide(
         Layer.merge(Layer.succeed(LictorConfig, config(stateDir)), recordingBroker(seen, 200)),
       ),
@@ -220,13 +220,13 @@ describe('agent listener', () => {
   it('does not corrupt a multi-byte character split across chunks', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
     const received: string[] = [];
-    const ListenerLive = AgentListener.DefaultWithoutDependencies.pipe(
+    const ListenerLive = AgentListener.layer.pipe(
       Layer.provide(
         Layer.merge(
           Layer.succeed(LictorConfig, config(stateDir)),
           Layer.succeed(
             CapabilityBroker,
-            CapabilityBroker.make({
+            CapabilityBroker.of({
               callTool: () => Effect.die('unused'),
               listTools: [],
               handleMcp: ((
@@ -273,7 +273,7 @@ describe('agent listener', () => {
   it('rejects a malformed line without reaching the broker', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
     const seen: SeenIdentity[] = [];
-    const ListenerLive = AgentListener.DefaultWithoutDependencies.pipe(
+    const ListenerLive = AgentListener.layer.pipe(
       Layer.provide(
         Layer.merge(Layer.succeed(LictorConfig, config(stateDir)), recordingBroker(seen)),
       ),
@@ -314,7 +314,7 @@ describe('agent listener', () => {
       const built = await Effect.runPromise(
         Effect.flatMap(AgentListener, () => Effect.succeed('built')).pipe(
           Effect.provide(
-            AgentListener.DefaultWithoutDependencies.pipe(
+            AgentListener.layer.pipe(
               Layer.provide(
                 Layer.merge(Layer.succeed(LictorConfig, config(stateDir)), recordingBroker([])),
               ),
@@ -342,7 +342,7 @@ describe('agent listener', () => {
       const built = await Effect.runPromise(
         Effect.flatMap(AgentListener, () => Effect.succeed('built')).pipe(
           Effect.provide(
-            AgentListener.DefaultWithoutDependencies.pipe(
+            AgentListener.layer.pipe(
               Layer.provide(
                 Layer.merge(Layer.succeed(LictorConfig, config(stateDir)), recordingBroker([])),
               ),
@@ -366,7 +366,7 @@ describe('agent listener', () => {
     const built = await Effect.runPromise(
       Effect.flatMap(AgentListener, () => Effect.succeed('built')).pipe(
         Effect.provide(
-          AgentListener.DefaultWithoutDependencies.pipe(
+          AgentListener.layer.pipe(
             Layer.provide(
               Layer.merge(
                 Layer.succeed(LictorConfig, config(stateDir, 'disabled')),
@@ -388,7 +388,7 @@ describe('agent listener', () => {
       Effect.flip(
         Effect.flatMap(AgentListener, () => Effect.void).pipe(
           Effect.provide(
-            AgentListener.DefaultWithoutDependencies.pipe(
+            AgentListener.layer.pipe(
               Layer.provide(
                 Layer.merge(Layer.succeed(LictorConfig, config(stateDir)), recordingBroker([])),
               ),

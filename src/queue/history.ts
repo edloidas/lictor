@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { Schema } from 'effect';
 import type { TriggerRecord, WorkItem } from '../work-item.ts';
 
-const natural = Schema.Number.pipe(Schema.int(), Schema.nonNegative());
+const natural = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 export const HistoryFilter = Schema.Struct({
   repository: Schema.optional(Schema.String),
   number: Schema.optional(natural),
@@ -11,7 +11,7 @@ export const HistoryFilter = Schema.Struct({
   until: Schema.optional(natural),
   query: Schema.optional(Schema.String),
   after: Schema.optional(natural),
-  limit: Schema.optional(natural.pipe(Schema.between(1, 100))),
+  limit: Schema.optional(natural.check(Schema.isBetween({ minimum: 1, maximum: 100 }))),
 });
 export const historySchema = `
 CREATE TABLE IF NOT EXISTS messages (

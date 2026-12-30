@@ -1,15 +1,17 @@
 import { Schema } from 'effect';
 
-const Reaction = Schema.Literal('eyes', 'rocket', 'confused');
+const Reaction = Schema.Literals(['eyes', 'rocket', 'confused']);
 export const Reactions = Schema.Struct({
   acknowledge: Reaction,
   completed: Reaction,
   failed: Reaction,
-}).pipe(
-  Schema.filter((r) => new Set(Object.values(r)).size === 3 || 'Reaction roles must be distinct'),
+}).check(
+  Schema.makeFilter(
+    (r) => new Set(Object.values(r)).size === 3 || 'Reaction roles must be distinct',
+  ),
 );
 export type Reactions = typeof Reactions.Type;
-export const Guidance = Schema.Literal('default', 'concise', 'match-language');
+export const Guidance = Schema.Literals(['default', 'concise', 'match-language']);
 
 /**
  * Why an item qualified. One job can carry several — an assignment whose body
@@ -135,7 +137,7 @@ export type WorkItem = {
   readonly answerUrl?: string;
 };
 
-export const ContextRefSchema: Schema.Schema<ContextRef> = Schema.Union(
+export const ContextRefSchema: Schema.Codec<ContextRef> = Schema.Union([
   Schema.Struct({ kind: Schema.Literal('issue_comment'), id: Schema.Number }),
   Schema.Struct({ kind: Schema.Literal('review_comment'), id: Schema.Number }),
   Schema.Struct({ kind: Schema.Literal('review'), id: Schema.Number, number: Schema.Number }),
@@ -146,15 +148,15 @@ export const ContextRefSchema: Schema.Schema<ContextRef> = Schema.Union(
     number: Schema.Number,
   }),
   Schema.Struct({ kind: Schema.Literal('body'), number: Schema.Number }),
-);
+]);
 
-export const TriggerRecordSchema: Schema.Schema<TriggerRecord> = Schema.Struct({
+export const TriggerRecordSchema: Schema.Codec<TriggerRecord> = Schema.Struct({
   source: ContextRefSchema,
   url: Schema.String,
   text: Schema.String,
   clipped: Schema.Boolean,
   poster: Schema.String,
-  editor: Schema.optionalWith(Schema.String, { exact: true }),
+  editor: Schema.optionalKey(Schema.String),
   revision: Schema.String,
   observedAt: Schema.Number,
 });
@@ -165,48 +167,46 @@ export const TriggerRecordSchema: Schema.Schema<TriggerRecord> = Schema.Struct({
  * ! otherwise fail `decodeJob` and be dead-lettered as an invalid payload at
  * ! claim time.
  */
-export const WorkItemSchema: Schema.Schema<WorkItem> = Schema.Struct({
-  origin: Schema.optionalWith(
-    Schema.Union(
-      Schema.Literal('missing', 'expired'),
+export const WorkItemSchema: Schema.Codec<WorkItem> = Schema.Struct({
+  origin: Schema.optionalKey(
+    Schema.Union([
+      Schema.Literals(['missing', 'expired']),
       Schema.Struct({
-        reason: Schema.Literal('assigned', 'mentioned', 'review_requested'),
+        reason: Schema.Literals(['assigned', 'mentioned', 'review_requested']),
         source: ContextRefSchema,
         jobId: Schema.Number,
       }),
-    ),
-    { exact: true },
+    ]),
   ),
-  followUp: Schema.optionalWith(
+  followUp: Schema.optionalKey(
     Schema.Struct({
       parent: Schema.Number,
       purpose: Schema.String,
-      contextRefs: Schema.optionalWith(Schema.Array(Schema.String), { exact: true }),
+      contextRefs: Schema.optionalKey(Schema.Array(Schema.String)),
       key: Schema.String,
     }),
-    { exact: true },
   ),
   deliveryId: Schema.String,
   interactionId: Schema.String,
   repository: Schema.String,
-  approvalRequired: Schema.optionalWith(Schema.Boolean, { exact: true }),
-  reactions: Schema.optionalWith(Reactions, { exact: true }),
-  guidance: Schema.optionalWith(Guidance, { exact: true }),
-  continuation: Schema.optionalWith(Schema.Boolean, { exact: true }),
+  approvalRequired: Schema.optionalKey(Schema.Boolean),
+  reactions: Schema.optionalKey(Reactions),
+  guidance: Schema.optionalKey(Guidance),
+  continuation: Schema.optionalKey(Schema.Boolean),
   sender: Schema.String,
   targets: Schema.Array(Schema.String),
-  reasons: Schema.Array(Schema.Literal('assigned', 'mentioned', 'review_requested', 'continued')),
+  reasons: Schema.Array(
+    Schema.Literals(['assigned', 'mentioned', 'review_requested', 'continued']),
+  ),
   subject: Schema.Struct({
-    kind: Schema.Literal('issue', 'pull_request'),
+    kind: Schema.Literals(['issue', 'pull_request']),
     number: Schema.Number,
     title: Schema.String,
     url: Schema.String,
   }),
-  contextUrl: Schema.optionalWith(Schema.String, { exact: true }),
-  context: Schema.optionalWith(ContextRefSchema, { exact: true }),
-  operatorInstruction: Schema.optionalWith(Schema.String.pipe(Schema.maxLength(8192)), {
-    exact: true,
-  }),
-  trigger: Schema.optionalWith(TriggerRecordSchema, { exact: true }),
-  answerUrl: Schema.optionalWith(Schema.String, { exact: true }),
+  contextUrl: Schema.optionalKey(Schema.String),
+  context: Schema.optionalKey(ContextRefSchema),
+  operatorInstruction: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(8192))),
+  trigger: Schema.optionalKey(TriggerRecordSchema),
+  answerUrl: Schema.optionalKey(Schema.String),
 });

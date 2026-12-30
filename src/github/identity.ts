@@ -1,5 +1,5 @@
-import { HttpClientRequest } from '@effect/platform';
-import { Clock, Data, Duration, Effect, Ref, Schedule, Schema } from 'effect';
+import { Clock, Context, Data, Duration, Effect, Layer, Ref, Schedule, Schema } from 'effect';
+import { HttpClientRequest } from 'effect/http';
 import { LictorConfig } from '../config.ts';
 import { GitHubClient } from './client.ts';
 import { DEFAULT_THROTTLE_WAIT_MS, isSecondaryRateLimit, retryAfterMs } from './retry-after.ts';
@@ -57,164 +57,167 @@ export type VerifiedIdentity = {
  * work — wrong account, refused, expired — fails, and `src/main.ts` turns that
  * into a deliberate shutdown.
  */
-export class GitHubIdentity extends Effect.Service<GitHubIdentity>()('GitHubIdentity', {
-  effect: Effect.gen(function* () {
-    const config = yield* LictorConfig;
-    const github = yield* GitHubClient;
-    const client = yield* github.authenticated;
+const makeGitHubIdentity = Effect.gen(function* () {
+  const config = yield* LictorConfig;
+  const github = yield* GitHubClient;
+  const client = yield* github.authenticated;
 
-    const probe = Effect.gen(function* () {
-      const response = yield* client.execute(HttpClientRequest.get('/user')).pipe(
-        Effect.mapError(
-          (cause) =>
-            new GitHubIdentityError({
-              message: 'Could not reach GitHub to verify the configured credential',
-              transient: true,
-              cause,
-            }),
-        ),
+  const probe = Effect.gen(function* () {
+    const response = yield* client.execute(HttpClientRequest.get('/user')).pipe(
+      Effect.mapError(
+        (cause) =>
+          new GitHubIdentityError({
+            message: 'Could not reach GitHub to verify the configured credential',
+            transient: true,
+            cause,
+          }),
+      ),
+    );
+
+    // GitHub answers 403 for a refused credential and for a momentarily empty
+    // bucket alike, and a secondary limit arrives with neither rate header —
+    // so the body must be read before calling a 403 a dead credential.
+    const hinted = retryAfterMs(response.headers, yield* Clock.currentTimeMillis);
+    const throttled =
+      response.status === 403 &&
+      (hinted !== undefined ||
+        // No reset time is still an exhausted bucket; `retryAfterMs` has
+        // nothing to offer, not no throttle.
+        response.headers['x-ratelimit-remaining'] === '0' ||
+        isSecondaryRateLimit(yield* Effect.orElseSucceed(response.text, () => '')));
+
+    if (response.status === 401 || (response.status === 403 && !throttled)) {
+      return yield* new GitHubIdentityError({
+        message: `GitHub rejected the configured credential with status ${response.status}`,
+      });
+    }
+    if (response.status === 429 || response.status === 403 || response.status >= 500) {
+      const wait =
+        response.status === 429 || throttled ? (hinted ?? DEFAULT_THROTTLE_WAIT_MS) : hinted;
+      return yield* new GitHubIdentityError({
+        message: `Verifying the configured credential returned status ${response.status}`,
+        transient: true,
+        ...(wait === undefined ? {} : { retryAfterMs: wait }),
+      });
+    }
+    if (response.status < 200 || response.status >= 300) {
+      return yield* new GitHubIdentityError({
+        message: `Verifying the configured credential returned status ${response.status}`,
+      });
+    }
+
+    // Decoded inside the probe: a truncated 200 is as transient as a request
+    // that never arrived, and outside the retry it would look like a bad token.
+    const body = yield* Effect.flatMap(response.json, Schema.decodeUnknownEffect(User)).pipe(
+      Effect.mapError(
+        (cause) =>
+          new GitHubIdentityError({
+            message: 'Could not read the authenticated user',
+            transient: true,
+            cause,
+          }),
+      ),
+    );
+
+    return { body, headers: response.headers };
+  });
+
+  const verify = Effect.gen(function* () {
+    const attempts = yield* Ref.make(0);
+    const { body, headers } = yield* probe.pipe(
+      // All waiting happens here and none in the schedule: the schedule cannot
+      // see the error carrying `retryAfterMs`, and composing the two turns a
+      // requested 30s into 30s-plus-backoff — sooner than GitHub asked is what
+      // turns a throttle into a block.
+      Effect.tapError((error) =>
+        error.transient === true
+          ? Ref.updateAndGet(attempts, (count) => count + 1).pipe(
+              Effect.flatMap((count) => {
+                const backoff = Math.min(1000 * 2 ** (count - 1), MAX_PROBE_GAP_MS);
+                const wait = error.retryAfterMs ?? backoff;
+                return Effect.logWarning('Retrying GitHub credential verification')
+                  .pipe(Effect.annotateLogs({ reason: error.message, waitMs: wait }))
+                  .pipe(Effect.andThen(Effect.sleep(Duration.millis(wait))));
+              }),
+            )
+          : Effect.void,
+      ),
+      // No attempt or elapsed limit on purpose — see the class comment.
+      Effect.retry({
+        while: (error: GitHubIdentityError) => error.transient === true,
+        schedule: Schedule.forever,
+      }),
+    );
+
+    const login = body.login.trim().toLowerCase();
+
+    if (login !== config.expectedLogin) {
+      return yield* new GitHubIdentityError({
+        message: `Credential belongs to ${login}, not the expected ${config.expectedLogin}`,
+      });
+    }
+
+    // Self-trust is a self-trigger loop with extra steps; qualification drops
+    // self-authored deliveries regardless, but refuse rather than ignore this.
+    if (config.trustedSenders.some((sender) => sender.trim().toLowerCase() === login)) {
+      return yield* new GitHubIdentityError({
+        message: `${login} authenticates this daemon and must not be a trusted sender`,
+      });
+    }
+
+    // `x-oauth-scopes` exists for classic tokens only. Absent means another
+    // credential class (fine-grained PAT ruled out, App token the future seam),
+    // so warn; present-but-insufficient fails — that token will 403 on the
+    // first clone, and boot beats per-job for finding out.
+    const scopes = headers['x-oauth-scopes'];
+    if (scopes === undefined) {
+      yield* Effect.logWarning('GitHub reported no token scopes').pipe(
+        Effect.annotateLogs({ login, expected: REQUIRED_SCOPE }),
       );
+    } else if (
+      !scopes
+        .split(',')
+        .map((scope) => scope.trim())
+        .includes(REQUIRED_SCOPE)
+    ) {
+      return yield* new GitHubIdentityError({
+        message: `The configured credential lacks the ${REQUIRED_SCOPE} scope; GitHub reports "${scopes}"`,
+      });
+    }
 
-      // GitHub answers 403 for a refused credential and for a momentarily empty
-      // bucket alike, and a secondary limit arrives with neither rate header —
-      // so the body must be read before calling a 403 a dead credential.
-      const hinted = retryAfterMs(response.headers, yield* Clock.currentTimeMillis);
-      const throttled =
-        response.status === 403 &&
-        (hinted !== undefined ||
-          // No reset time is still an exhausted bucket; `retryAfterMs` has
-          // nothing to offer, not no throttle.
-          response.headers['x-ratelimit-remaining'] === '0' ||
-          isSecondaryRateLimit(yield* Effect.orElseSucceed(response.text, () => '')));
+    const header = headers['github-authentication-token-expiration'];
+    const parsed = header === undefined ? Number.NaN : Date.parse(header);
+    const tokenExpiresAt = Number.isNaN(parsed) ? undefined : parsed;
 
-      if (response.status === 401 || (response.status === 403 && !throttled)) {
+    if (tokenExpiresAt !== undefined) {
+      const remaining = tokenExpiresAt - (yield* Clock.currentTimeMillis);
+      if (remaining <= 0) {
         return yield* new GitHubIdentityError({
-          message: `GitHub rejected the configured credential with status ${response.status}`,
+          message: 'The configured credential has expired',
         });
       }
-      if (response.status === 429 || response.status === 403 || response.status >= 500) {
-        const wait =
-          response.status === 429 || throttled ? (hinted ?? DEFAULT_THROTTLE_WAIT_MS) : hinted;
-        return yield* new GitHubIdentityError({
-          message: `Verifying the configured credential returned status ${response.status}`,
-          transient: true,
-          ...(wait === undefined ? {} : { retryAfterMs: wait }),
-        });
-      }
-      if (response.status < 200 || response.status >= 300) {
-        return yield* new GitHubIdentityError({
-          message: `Verifying the configured credential returned status ${response.status}`,
-        });
-      }
-
-      // Decoded inside the probe: a truncated 200 is as transient as a request
-      // that never arrived, and outside the retry it would look like a bad token.
-      const body = yield* Effect.flatMap(response.json, Schema.decodeUnknown(User)).pipe(
-        Effect.mapError(
-          (cause) =>
-            new GitHubIdentityError({
-              message: 'Could not read the authenticated user',
-              transient: true,
-              cause,
-            }),
-        ),
-      );
-
-      return { body, headers: response.headers };
-    });
-
-    const verify = Effect.gen(function* () {
-      const attempts = yield* Ref.make(0);
-      const { body, headers } = yield* probe.pipe(
-        // All waiting happens here and none in the schedule: the schedule cannot
-        // see the error carrying `retryAfterMs`, and composing the two turns a
-        // requested 30s into 30s-plus-backoff — sooner than GitHub asked is what
-        // turns a throttle into a block.
-        Effect.tapError((error) =>
-          error.transient === true
-            ? Ref.updateAndGet(attempts, (count) => count + 1).pipe(
-                Effect.flatMap((count) => {
-                  const backoff = Math.min(1000 * 2 ** (count - 1), MAX_PROBE_GAP_MS);
-                  const wait = error.retryAfterMs ?? backoff;
-                  return Effect.logWarning('Retrying GitHub credential verification')
-                    .pipe(Effect.annotateLogs({ reason: error.message, waitMs: wait }))
-                    .pipe(Effect.zipRight(Effect.sleep(Duration.millis(wait))));
-                }),
-              )
-            : Effect.void,
-        ),
-        // No attempt or elapsed limit on purpose — see the class comment.
-        Effect.retry({
-          while: (error: GitHubIdentityError) => error.transient === true,
-          schedule: Schedule.forever,
-        }),
-      );
-
-      const login = body.login.trim().toLowerCase();
-
-      if (login !== config.expectedLogin) {
-        return yield* new GitHubIdentityError({
-          message: `Credential belongs to ${login}, not the expected ${config.expectedLogin}`,
-        });
-      }
-
-      // Self-trust is a self-trigger loop with extra steps; qualification drops
-      // self-authored deliveries regardless, but refuse rather than ignore this.
-      if (config.trustedSenders.some((sender) => sender.trim().toLowerCase() === login)) {
-        return yield* new GitHubIdentityError({
-          message: `${login} authenticates this daemon and must not be a trusted sender`,
-        });
-      }
-
-      // `x-oauth-scopes` exists for classic tokens only. Absent means another
-      // credential class (fine-grained PAT ruled out, App token the future seam),
-      // so warn; present-but-insufficient fails — that token will 403 on the
-      // first clone, and boot beats per-job for finding out.
-      const scopes = headers['x-oauth-scopes'];
-      if (scopes === undefined) {
-        yield* Effect.logWarning('GitHub reported no token scopes').pipe(
-          Effect.annotateLogs({ login, expected: REQUIRED_SCOPE }),
+      if (remaining < EXPIRY_WARNING_MS) {
+        yield* Effect.logWarning('GitHub credential expires soon').pipe(
+          Effect.annotateLogs({
+            login,
+            days: Math.floor(remaining / (24 * 60 * 60 * 1000)),
+          }),
         );
-      } else if (
-        !scopes
-          .split(',')
-          .map((scope) => scope.trim())
-          .includes(REQUIRED_SCOPE)
-      ) {
-        return yield* new GitHubIdentityError({
-          message: `The configured credential lacks the ${REQUIRED_SCOPE} scope; GitHub reports "${scopes}"`,
-        });
       }
+    }
 
-      const header = headers['github-authentication-token-expiration'];
-      const parsed = header === undefined ? Number.NaN : Date.parse(header);
-      const tokenExpiresAt = Number.isNaN(parsed) ? undefined : parsed;
+    return { login, tokenExpiresAt } satisfies VerifiedIdentity;
+  });
 
-      if (tokenExpiresAt !== undefined) {
-        const remaining = tokenExpiresAt - (yield* Clock.currentTimeMillis);
-        if (remaining <= 0) {
-          return yield* new GitHubIdentityError({
-            message: 'The configured credential has expired',
-          });
-        }
-        if (remaining < EXPIRY_WARNING_MS) {
-          yield* Effect.logWarning('GitHub credential expires soon').pipe(
-            Effect.annotateLogs({
-              login,
-              days: Math.floor(remaining / (24 * 60 * 60 * 1000)),
-            }),
-          );
-        }
-      }
+  // Memoized: many callers share one probe and one verdict, including its
+  // fatal outcome — nothing reaching that branch heals without a new token.
+  const verified = yield* Effect.cached(verify);
 
-      return { login, tokenExpiresAt } satisfies VerifiedIdentity;
-    });
-
-    // Memoized: many callers share one probe and one verdict, including its
-    // fatal outcome — nothing reaching that branch heals without a new token.
-    const verified = yield* Effect.cached(verify);
-
-    return { verified };
-  }),
-  dependencies: [LictorConfig.Default, GitHubClient.Default],
-}) {}
+  return { verified };
+});
+export class GitHubIdentity extends Context.Service<
+  GitHubIdentity,
+  Effect.Success<typeof makeGitHubIdentity>
+>()('GitHubIdentity') {
+  static readonly layer = Layer.effect(GitHubIdentity, makeGitHubIdentity);
+}

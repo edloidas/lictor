@@ -25,7 +25,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 5,
           stderrRetention: 'head',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result).toEqual({
@@ -49,7 +49,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 1,
           stderrRetention: 'head',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stdout).toBe('');
@@ -68,7 +68,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 2,
           stderrRetention: 'head',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stdout).toBe('a');
@@ -87,7 +87,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 5,
           stderrRetention: 'head',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stdout).toBe('abcde');
@@ -106,7 +106,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 5,
           stderrRetention: 'head',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stdoutTruncated).toBe(false);
@@ -125,7 +125,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 5,
           stderrRetention: 'tail',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stderr).toBe('fghij');
@@ -150,7 +150,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 5,
           stderrRetention: 'tail',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stderr).toBe('vwxyz');
@@ -173,7 +173,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 4,
           stderrRetention: 'tail',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stdout).toBe('abcd');
@@ -192,7 +192,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 3,
           stderrRetention: 'tail',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stderr).toBe('b');
@@ -210,7 +210,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 6,
           stderrRetention: 'tail',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stderr).toBe('abc');
@@ -236,7 +236,7 @@ describe('ProcessRunner', () => {
             outputLimitBytes: 1024 * 1024,
             stderrRetention,
           });
-        }).pipe(Effect.provide(ProcessRunner.Default)),
+        }).pipe(Effect.provide(ProcessRunner.layer)),
       );
 
       expect(Buffer.byteLength(result.stderr)).toBeLessThanOrEqual(1024 * 1024);
@@ -258,7 +258,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 4,
           stderrRetention: 'head',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stderr).toBe('�');
@@ -277,7 +277,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 4,
           stderrRetention: 'tail',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(result.stderr).toBe('�');
@@ -298,7 +298,7 @@ describe('ProcessRunner', () => {
           outputLimitBytes: 1024 * 1024,
           stderrRetention: 'tail',
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(Buffer.byteLength(result.stderr)).toBe(1024 * 1024);
@@ -321,7 +321,7 @@ describe('ProcessRunner', () => {
             outputLimitBytes: 4096,
             stderrRetention,
           });
-        }).pipe(Effect.provide(ProcessRunner.Default)),
+        }).pipe(Effect.provide(ProcessRunner.layer)),
       );
 
     const [tail, head] = await Promise.all([capturing('tail'), capturing('head')]);
@@ -365,7 +365,7 @@ describe('ProcessRunner', () => {
               }),
           },
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
 
     expect(Number(result.stdout.trim())).toBe(spawned);
@@ -402,7 +402,7 @@ describe('ProcessRunner', () => {
             forget: () => Effect.void,
           },
         });
-      }).pipe(Effect.provide(ProcessRunner.Default)),
+      }).pipe(Effect.provide(ProcessRunner.layer)),
     );
     survivor = Number(result.stdout.trim());
 
@@ -433,7 +433,7 @@ describe('ProcessRunner', () => {
             stderrRetention: 'head',
             register: {
               record: (recorded) =>
-                Effect.zipRight(
+                Effect.andThen(
                   Effect.sync(() => {
                     pgid = recorded;
                   }),
@@ -442,7 +442,7 @@ describe('ProcessRunner', () => {
               forget: () => Effect.void,
             },
           });
-        }).pipe(Effect.provide(ProcessRunner.Default)),
+        }).pipe(Effect.provide(ProcessRunner.layer)),
       ),
     );
 

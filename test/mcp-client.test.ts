@@ -3,12 +3,13 @@ import { describe, expect, it } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HttpClient, HttpClientRequest, HttpClientResponse } from '@effect/platform';
 import { Effect, Layer, Redacted, type Scope } from 'effect';
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { LictorConfig } from '../src/config.ts';
 import { AgentListener } from '../src/control/agent-listener.ts';
 import { CapabilityBroker } from '../src/github/capability-broker.ts';
 import { GitHubClient } from '../src/github/client.ts';
+import type { GitHubCredentialError } from '../src/github/credential.ts';
 import { CredentialHealth } from '../src/github/credential-health.ts';
 import { mintGrant } from '../src/github/grant.ts';
 import { GitHubIdentity } from '../src/github/identity.ts';
@@ -35,7 +36,7 @@ const work: WorkItem = {
 const issueBody = { number: 13, title: 'Capability transport', state: 'open' };
 
 const config = (stateDir: string) =>
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
     trustedSenders: [],
@@ -60,7 +61,7 @@ const config = (stateDir: string) =>
   });
 
 const send = (path: string, line: string) =>
-  Effect.async<string, Error>((resume) => {
+  Effect.callback<string, Error>((resume) => {
     let output = '';
     Bun.connect({
       unix: path,
@@ -107,7 +108,7 @@ const session = <A, E>(
   const requests: string[] = [];
   const ConfigLive = Layer.succeed(
     LictorConfig,
-    LictorConfig.make({ ...config(stateDir), autonomousTokens: autonomy ? 100000 : 0 }),
+    LictorConfig.of({ ...config(stateDir), autonomousTokens: autonomy ? 100000 : 0 }),
   );
   const client = HttpClient.make((request) => {
     requests.push(request.url);
@@ -151,17 +152,22 @@ const session = <A, E>(
   });
   const GitHubLive = Layer.succeed(
     GitHubClient,
-    GitHubClient.make({
+    GitHubClient.of({
       reconcileReaction: () => Effect.void,
       authenticated: Effect.succeed(
-        client.pipe(HttpClient.mapRequest(HttpClientRequest.prependUrl('https://api.github.test'))),
+        client.pipe(
+          HttpClient.mapRequestEffect(
+            (request): Effect.Effect<HttpClientRequest.HttpClientRequest, GitHubCredentialError> =>
+              Effect.succeed(HttpClientRequest.prependUrl(request, 'https://api.github.test')),
+          ),
+        ),
       ),
       addReaction: () => Effect.succeed(undefined),
     }),
   );
   const IdentityLive = Layer.succeed(
     GitHubIdentity,
-    GitHubIdentity.make({
+    GitHubIdentity.of({
       verified: Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }),
     }),
   );
@@ -170,22 +176,20 @@ const session = <A, E>(
     parsePolicy(
       '[defaults.capabilities]\nread = true\n[repositories]\nallow = ["edloidas/lictor"]',
       ['edloidas'],
-    ).pipe(Effect.map(Policy.make)),
+    ).pipe(Effect.map(Policy.of)),
   );
-  const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-  const BrokerLive = CapabilityBroker.DefaultWithoutDependencies.pipe(
+  const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
+  const BrokerLive = CapabilityBroker.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(GitHubLive, IdentityLive, PolicyLive, QueueLive, CredentialHealth.Default),
+      Layer.mergeAll(GitHubLive, IdentityLive, PolicyLive, QueueLive, CredentialHealth.layer),
     ),
   );
-  const ListenerLive = AgentListener.DefaultWithoutDependencies.pipe(
-    Layer.provide(Layer.merge(ConfigLive, BrokerLive)),
-  );
+  const ListenerLive = AgentListener.layer.pipe(Layer.provide(Layer.merge(ConfigLive, BrokerLive)));
   return Effect.runPromise(
     Effect.scoped(
       body({ stateDir, requests }).pipe(
         Effect.provide(
-          Layer.mergeAll(ListenerLive, QueueLive, PolicyLive, GitHubLive, CredentialHealth.Default),
+          Layer.mergeAll(ListenerLive, QueueLive, PolicyLive, GitHubLive, CredentialHealth.layer),
         ),
       ),
     ),
@@ -198,7 +202,8 @@ const running = Effect.gen(function* () {
   const queue = yield* WorkQueue;
   const listener = yield* AgentListener;
   const enqueued = yield* queue.enqueue(work);
-  const claimed = yield* Effect.fromNullable(yield* queue.claim);
+  const claimed = yield* queue.claim;
+  if (!claimed) return yield* Effect.die('Expected a claimed job');
   const { path } = yield* listener.open(enqueued.jobId, claimed.attempts, claimed.workerId);
   return { jobId: enqueued.jobId, path };
 });

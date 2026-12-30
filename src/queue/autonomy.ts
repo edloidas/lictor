@@ -24,8 +24,8 @@ export function installTasks(db: Database) {
 const usage = Schema.Struct({
   type: Schema.Literal('turn.completed'),
   usage: Schema.Struct({
-    input_tokens: Schema.NonNegativeInt,
-    output_tokens: Schema.NonNegativeInt,
+    input_tokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    output_tokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   }),
 });
 export function tokens(output: string) {
@@ -140,17 +140,17 @@ export const followTool = {
 };
 const request = Schema.Struct({
   contextRefs: Schema.optional(
-    Schema.Array(Schema.Literal('subject', 'trigger', 'answer', 'parent_result')).pipe(
-      Schema.maxItems(4),
+    Schema.Array(Schema.Literals(['subject', 'trigger', 'answer', 'parent_result'])).check(
+      Schema.isMaxLength(4),
     ),
   ),
-  at: Schema.optional(Schema.NonNegativeInt),
-  deadline: Schema.optional(Schema.NonNegativeInt),
-  everyMs: Schema.optional(Schema.Int.pipe(Schema.greaterThanOrEqualTo(60000))),
-  event: Schema.optional(Schema.Literal('merge', 'reply', 'change', 'ci_failure', 'ci_success')),
-  sha: Schema.optional(Schema.String.pipe(Schema.pattern(/^[a-f0-9]{40}$/))),
-  key: Schema.String.pipe(Schema.pattern(/^[a-zA-Z0-9_-]{1,64}$/)),
-  purpose: Schema.String.pipe(Schema.minLength(1), Schema.maxLength(1024)),
+  at: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  deadline: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  everyMs: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(60000))),
+  event: Schema.optional(Schema.Literals(['merge', 'reply', 'change', 'ci_failure', 'ci_success'])),
+  sha: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/))),
+  key: Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,64}$/)),
+  purpose: Schema.String.check(Schema.isBetweenLength(1, 1024)),
 });
 export function submit(
   db: Database,

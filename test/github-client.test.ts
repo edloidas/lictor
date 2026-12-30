@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { HttpClient, HttpClientResponse } from '@effect/platform';
 import { Effect, Layer, Redacted } from 'effect';
+import { HttpClient, HttpClientResponse } from 'effect/http';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { GitHubClient } from '../src/github/client.ts';
 import { GitHubCredential } from '../src/github/credential.ts';
@@ -8,7 +8,7 @@ import type { ContextRef } from '../src/work-item.ts';
 
 const ConfigLive = Layer.succeed(
   LictorConfig,
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('pat-value'),
     expectedLogin: 'adiutriel',
     trustedSenders: ['edloidas'],
@@ -45,16 +45,16 @@ const react = (target: ContextRef, status = 201) => {
     );
   });
   return Effect.runPromise(
-    Effect.either(
+    Effect.result(
       Effect.flatMap(GitHubClient, (github) =>
         github.addReaction('edloidas/lictor', target, 'eyes'),
       ).pipe(
         Effect.provide(
-          GitHubClient.DefaultWithoutDependencies.pipe(
+          GitHubClient.layer.pipe(
             Layer.provide(
               Layer.merge(
                 Layer.succeed(HttpClient.HttpClient, stub),
-                GitHubCredential.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive)),
+                GitHubCredential.layer.pipe(Layer.provide(ConfigLive)),
               ),
             ),
           ),
@@ -70,7 +70,7 @@ describe('GitHubClient.addReaction', () => {
   it('posts an issue-comment reaction to the issues comment endpoint', async () => {
     const { result, calls, bodies } = await react({ kind: 'issue_comment', id: 99 });
 
-    expect(result._tag).toBe('Right');
+    expect(result._tag).toBe('Success');
     expect(calls[0]).toBe(
       'POST https://api.github.com/repos/edloidas/lictor/issues/comments/99/reactions',
     );
@@ -96,17 +96,17 @@ describe('GitHubClient.addReaction', () => {
   it('treats an existing reaction as success', async () => {
     const { result } = await react({ kind: 'issue_comment', id: 99 }, 200);
 
-    expect(result._tag).toBe('Right');
+    expect(result._tag).toBe('Success');
   });
 
   it('classifies a refusal as a status the delivery loop can act on', async () => {
     const { result } = await react({ kind: 'issue_comment', id: 99 }, 403);
 
-    expect(result._tag).toBe('Left');
+    expect(result._tag).toBe('Failure');
     // The status itself, not the tag: the worker latches on 401, abandons on
     // 404, and honours a throttle, so a `GitHubStatusError` carrying 0 would
     // satisfy a tag-only assertion and route to none of them.
-    expect(result._tag === 'Left' ? result.left : undefined).toMatchObject({
+    expect(result._tag === 'Failure' ? result.failure : undefined).toMatchObject({
       _tag: 'GitHubStatusError',
       status: 403,
     });

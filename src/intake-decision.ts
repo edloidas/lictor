@@ -29,12 +29,10 @@ export type IntakeDecision = {
   readonly answered?: { readonly jobId: number; readonly resumed: boolean };
 };
 
-export const IntakeDecisionSchema: Schema.Schema<IntakeDecision> = Schema.Struct({
-  decision: Schema.Literal('queued', 'duplicate', 'answered', 'ignored'),
-  reason: Schema.optionalWith(Schema.Literal(...IGNORE_REASONS), { exact: true }),
-  notes: Schema.optionalWith(Schema.Array(Schema.Literal(...INTAKE_NOTES)), { exact: true }),
-  jobId: Schema.optionalWith(Schema.Number, { exact: true }),
-  answered: Schema.optionalWith(Schema.Struct({ jobId: Schema.Number, resumed: Schema.Boolean }), {
-    exact: true,
-  }),
+export const IntakeDecisionSchema: Schema.Codec<IntakeDecision> = Schema.Struct({
+  decision: Schema.Literals(['queued', 'duplicate', 'answered', 'ignored']),
+  reason: Schema.optionalKey(Schema.Literals(IGNORE_REASONS)),
+  notes: Schema.optionalKey(Schema.Array(Schema.Literals(INTAKE_NOTES))),
+  jobId: Schema.optionalKey(Schema.Number),
+  answered: Schema.optionalKey(Schema.Struct({ jobId: Schema.Number, resumed: Schema.Boolean })),
 });

@@ -13,12 +13,22 @@ const required = new Map([
 const load = (values: Map<string, string>) =>
   Effect.provide(
     LictorConfig,
-    LictorConfig.Default.pipe(
-      Layer.provide(Layer.setConfigProvider(ConfigProvider.fromMap(values))),
+    LictorConfig.layer.pipe(
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnvRecord(Object.fromEntries(values), { preserveEmptyStrings: true }),
+        ),
+      ),
     ),
   );
 
 describe('LictorConfig', () => {
+  test('keeps the configured token out of diagnostics', async () => {
+    const config = await Effect.runPromise(load(required));
+    expect(String(config.githubToken)).not.toContain('test-token');
+    expect(JSON.stringify(config)).not.toContain('test-token');
+  });
+
   test('enables autonomous execution when no executor is configured', async () => {
     expect((await Effect.runPromise(load(required))).executor).toBe('codex');
   });
@@ -100,6 +110,11 @@ describe('LictorConfig', () => {
 
   test.each([
     ['LICTOR_WORKER_POLL_MS', '0'],
+    ['LICTOR_SANDBOX_SUBJECTS', 'owner/repo#1,invalid'],
+    ['LICTOR_SANDBOX_SUBJECTS', ''],
+    ['LICTOR_ROOT_TOKENS', '49999'],
+    ['LICTOR_CODEX_SANDBOX', 'unrestricted'],
+    ['LICTOR_GITHUB_LOGIN', '  '],
     ['LICTOR_WORKER_MAX_ATTEMPTS', '-1'],
     ['LICTOR_EXECUTOR_TIMEOUT_MS', '86400001'],
     ['LICTOR_EXECUTOR_OUTPUT_BYTES', '1.5'],

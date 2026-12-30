@@ -1,6 +1,6 @@
-import { FetchHttpClient } from '@effect/platform';
 import { BunHttpServer, BunRuntime } from '@effect/platform-bun';
 import { Cause, Clock, Effect, Layer } from 'effect';
+import { FetchHttpClient } from 'effect/http';
 import { LictorConfig, legacyStateConflict, port } from './config.ts';
 import { AgentListener } from './control/agent-listener.ts';
 import { ControlPlane, ControlServer } from './control/control-plane.ts';
@@ -24,43 +24,41 @@ import { supervisor } from './supervision.ts';
 import { Worker } from './worker.ts';
 import { DiskStat, RepositoryWorkspace } from './workspace/repository-workspace.ts';
 
-const ConfigLive = LictorConfig.Default;
-const PolicyLive = Policy.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-const CredentialLive = GitHubCredential.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-const ClientLive = GitHubClient.DefaultWithoutDependencies.pipe(
+const ConfigLive = LictorConfig.live;
+const PolicyLive = Policy.layer.pipe(Layer.provide(ConfigLive));
+const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
+const CredentialLive = GitHubCredential.layer.pipe(Layer.provide(ConfigLive));
+const ClientLive = GitHubClient.layer.pipe(
   Layer.provide(Layer.merge(CredentialLive, FetchHttpClient.layer)),
 );
-const WorkspaceLive = RepositoryWorkspace.DefaultWithoutDependencies.pipe(
+const WorkspaceLive = RepositoryWorkspace.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(ConfigLive, ProcessRunner.Default, DiskStat.Default, CredentialLive, QueueLive),
+    Layer.mergeAll(ConfigLive, ProcessRunner.layer, DiskStat.layer, CredentialLive, QueueLive),
   ),
 );
-const IdentityLive = GitHubIdentity.DefaultWithoutDependencies.pipe(
-  Layer.provide(Layer.merge(ConfigLive, ClientLive)),
-);
-const BrokerLive = CapabilityBroker.DefaultWithoutDependencies.pipe(
+const IdentityLive = GitHubIdentity.layer.pipe(Layer.provide(Layer.merge(ConfigLive, ClientLive)));
+const BrokerLive = CapabilityBroker.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(ClientLive, IdentityLive, PolicyLive, QueueLive, CredentialHealth.Default),
+    Layer.mergeAll(ClientLive, IdentityLive, PolicyLive, QueueLive, CredentialHealth.layer),
   ),
 );
-const AgentListenerLive = AgentListener.DefaultWithoutDependencies.pipe(
+const AgentListenerLive = AgentListener.layer.pipe(
   Layer.provide(Layer.merge(ConfigLive, BrokerLive)),
 );
-const ExecutorLive = AgentExecutor.DefaultWithoutDependencies.pipe(
-  Layer.provide(Layer.mergeAll(ConfigLive, ProcessRunner.Default, AgentListenerLive, QueueLive)),
+const ExecutorLive = AgentExecutor.layer.pipe(
+  Layer.provide(Layer.mergeAll(ConfigLive, ProcessRunner.layer, AgentListenerLive, QueueLive)),
 );
 // The broker is reachable only from the agent's own listener. The operator plane
 // does not depend on it, so no operator command can route into a capability.
-const ControlLive = ControlPlane.DefaultWithoutDependencies.pipe(
+const ControlLive = ControlPlane.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(ConfigLive, PolicyLive, QueueLive, CredentialHealth.Default, ClientLive),
+    Layer.mergeAll(ConfigLive, PolicyLive, QueueLive, CredentialHealth.layer, ClientLive),
   ),
 );
-const ControlServerLive = ControlServer.DefaultWithoutDependencies.pipe(
+const ControlServerLive = ControlServer.layer.pipe(
   Layer.provide(Layer.merge(ConfigLive, ControlLive)),
 );
-const WorkerLive = Worker.DefaultWithoutDependencies.pipe(
+const WorkerLive = Worker.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       ConfigLive,
@@ -68,21 +66,21 @@ const WorkerLive = Worker.DefaultWithoutDependencies.pipe(
       QueueLive,
       ExecutorLive,
       WorkspaceLive,
-      CredentialHealth.Default,
+      CredentialHealth.layer,
     ),
   ),
 );
-const DeliveryWorkerLive = DeliveryWorker.DefaultWithoutDependencies.pipe(
+const DeliveryWorkerLive = DeliveryWorker.layer.pipe(
   Layer.provide(Layer.mergeAll(ConfigLive, ClientLive, IdentityLive, PolicyLive, QueueLive)),
 );
-const OutboxWorkerLive = OutboxWorker.DefaultWithoutDependencies.pipe(
+const OutboxWorkerLive = OutboxWorker.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(ConfigLive, QueueLive, ClientLive, PolicyLive, CredentialHealth.Default),
+    Layer.mergeAll(ConfigLive, QueueLive, ClientLive, PolicyLive, CredentialHealth.layer),
   ),
 );
-const PollerLive = NotificationPoller.DefaultWithoutDependencies.pipe(
+const PollerLive = NotificationPoller.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(ConfigLive, ClientLive, QueueLive, PolicyLive, CredentialHealth.Default),
+    Layer.mergeAll(ConfigLive, ClientLive, QueueLive, PolicyLive, CredentialHealth.layer),
   ),
 );
 const Services = Layer.mergeAll(
@@ -92,7 +90,7 @@ const Services = Layer.mergeAll(
   PolicyLive,
   QueueLive,
   WorkspaceLive,
-  CredentialHealth.Default,
+  CredentialHealth.layer,
   BrokerLive,
   ControlLive,
   ControlServerLive,
@@ -115,14 +113,14 @@ const stop = (message: string, cause?: Cause.Cause<unknown>) =>
         ? {}
         : { reason: describeCause(cause), operation: failureOperation(cause) ?? 'unknown' },
     ),
-    Effect.zipRight(Effect.sync(() => process.kill(process.pid, 'SIGTERM'))),
+    Effect.andThen(Effect.sync(() => process.kill(process.pid, 'SIGTERM'))),
   );
 
 const supervised = supervisor(stop);
 
 const Application = Layer.merge(
   Server,
-  Layer.scopedDiscard(
+  Layer.effectDiscard(
     Effect.gen(function* () {
       const identity = yield* GitHubIdentity;
       const queue = yield* WorkQueue;
@@ -150,8 +148,8 @@ const Application = Layer.merge(
         // Interrupt-only causes are shutdown reaching a sweep, treated as clean
         // like `supervised`. Described rather than `.message`d: `QueueError`
         // carries no message, and the authored operation name goes beside it.
-        Effect.catchAllCause((cause) =>
-          Cause.isInterruptedOnly(cause)
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
             ? Effect.void
             : Effect.logError('Session sweep failed').pipe(
                 Effect.annotateLogs({
@@ -184,7 +182,7 @@ const Application = Layer.merge(
           // qualify would be reclaimed and retried forever. Forked separately —
           // one `Effect.all` fail-fasts, letting a defect in either loop take
           // the other down with it.
-          Effect.zipRight(
+          Effect.andThen(
             Effect.all([
               Effect.forkScoped(supervised('worker', 'never', worker.run)),
               Effect.forkScoped(supervised('delivery worker', 'never', deliveryWorker.run)),
@@ -228,8 +226,8 @@ const Application = Layer.merge(
               .pipe(
                 // Interrupt-only means shutdown, as in `sweepSessions`; described
                 // because `QueueError` has no message, operation name beside it.
-                Effect.catchAllCause((cause) =>
-                  Cause.isInterruptedOnly(cause)
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
                     ? Effect.void
                     : Effect.logError('Queue maintenance failed').pipe(
                         Effect.annotateLogs({
@@ -247,7 +245,7 @@ const Application = Layer.merge(
   ),
 ).pipe(Layer.provide(Services));
 
-const Main = Layer.unwrapEffect(
+const Main = Layer.unwrap(
   Effect.map(port, (bound) => Layer.provide(Application, BunHttpServer.layer({ port: bound }))),
 );
 
@@ -259,7 +257,7 @@ const guardLegacyState = Effect.flatMap(LictorConfig, (config) => {
   const conflict = legacyStateConflict(config);
   return conflict === undefined
     ? Effect.void
-    : Effect.logFatal(conflict).pipe(Effect.zipRight(Effect.fail(new Error(conflict))));
+    : Effect.logFatal(conflict).pipe(Effect.andThen(Effect.fail(new Error(conflict))));
 }).pipe(Effect.provide(ConfigLive));
 
-BunRuntime.runMain(Effect.zipRight(guardLegacyState, Layer.launch(Main)));
+BunRuntime.runMain(Effect.andThen(guardLegacyState, Layer.launch(Main)));

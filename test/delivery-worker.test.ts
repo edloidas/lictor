@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-import { HttpClient, HttpClientRequest, HttpClientResponse } from '@effect/platform';
 import {
   Clock,
   Effect,
@@ -7,15 +6,17 @@ import {
   identity,
   Layer,
   Logger,
+  Option,
   Queue,
   Redacted,
   Schema,
-  TestClock,
-  TestContext,
 } from 'effect';
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
+import { TestClock } from 'effect/testing';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { DeliveryWorker, isTerminalFailure } from '../src/delivery-worker.ts';
 import { GitHubClient, GitHubRequestError } from '../src/github/client.ts';
+import type { GitHubCredentialError } from '../src/github/credential.ts';
 import {
   GitHubIdentity,
   GitHubIdentityError,
@@ -25,7 +26,7 @@ import { Policy, parsePolicy } from '../src/policy.ts';
 import { QueueError, WorkQueue } from '../src/queue/work-queue.ts';
 import type { WorkItem } from '../src/work-item.ts';
 
-const config = LictorConfig.make({
+const config = LictorConfig.of({
   githubToken: Redacted.make('pat-value'),
   expectedLogin: 'adiutriel',
   trustedSenders: ['edloidas'],
@@ -110,7 +111,7 @@ const services = (
     // bypassed, and both leave the suite green.
     readonly requests: string[];
     readonly maxQueueDepth?: number;
-    readonly queue?: (queue: WorkQueue) => WorkQueue;
+    readonly queue?: (queue: typeof WorkQueue.Service) => typeof WorkQueue.Service;
     readonly deliveryMaxBytes?: number;
     readonly commentBody?: string;
     readonly policy?: string;
@@ -124,9 +125,9 @@ const services = (
       : { ...config, deliveryMaxBytes: options.deliveryMaxBytes },
   );
   const QueueLive = Layer.effect(WorkQueue, Effect.map(WorkQueue, options.queue ?? identity)).pipe(
-    Layer.provide(WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive))),
+    Layer.provide(WorkQueue.layer.pipe(Layer.provide(ConfigLive))),
   );
-  const IdentityLive = Layer.succeed(GitHubIdentity, GitHubIdentity.make({ verified }));
+  const IdentityLive = Layer.succeed(GitHubIdentity, GitHubIdentity.of({ verified }));
   let delayed = false;
   const client = HttpClient.make((request) => {
     options.requests.push(request.url);
@@ -145,14 +146,19 @@ const services = (
     );
     if (options.firstRequestDelayMs === undefined || delayed) return respond;
     delayed = true;
-    return Effect.sleep(`${options.firstRequestDelayMs} millis`).pipe(Effect.zipRight(respond));
+    return Effect.sleep(`${options.firstRequestDelayMs} millis`).pipe(Effect.andThen(respond));
   });
   const GitHubLive = Layer.succeed(
     GitHubClient,
-    GitHubClient.make({
+    GitHubClient.of({
       reconcileReaction: () => Effect.void,
       authenticated: Effect.succeed(
-        client.pipe(HttpClient.mapRequest(HttpClientRequest.prependUrl('https://api.github.test'))),
+        client.pipe(
+          HttpClient.mapRequestEffect(
+            (req): Effect.Effect<HttpClientRequest.HttpClientRequest, GitHubCredentialError> =>
+              Effect.succeed(HttpClientRequest.prependUrl(req, 'https://api.github.test')),
+          ),
+        ),
       ),
       addReaction: (repository, target) =>
         options.reactionStatus !== undefined && options.reactionStatus >= 400
@@ -172,13 +178,10 @@ const services = (
       options.policy ??
         `[defaults]\nexecution = "automatic"\n[limits]\nmaxQueueDepth = ${options.maxQueueDepth ?? 10_000}\n[repositories]\nallow = ["edloidas/lictor"]`,
       ['edloidas'],
-    ).pipe(Effect.map(Policy.make)),
+    ).pipe(Effect.map(Policy.of)),
   );
   const Services = Layer.mergeAll(ConfigLive, QueueLive, GitHubLive, IdentityLive, PolicyLive);
-  return Layer.merge(
-    DeliveryWorker.DefaultWithoutDependencies.pipe(Layer.provide(Services)),
-    Services,
-  );
+  return Layer.merge(DeliveryWorker.layer.pipe(Layer.provide(Services)), Services);
 };
 
 const run = (
@@ -219,7 +222,7 @@ const run = (
           delivery: yield* queue.inspectDelivery('delivery-1'),
         };
       }).pipe(
-        Effect.provide(Logger.remove(Logger.defaultLogger)),
+        Effect.provide(Logger.layer([])),
         Effect.provide(services(verified, reactions, { ...options, requests })),
       ),
     ),
@@ -245,13 +248,13 @@ describe('DeliveryWorker', () => {
           });
           const worker = yield* DeliveryWorker;
           const claimedAt = yield* Clock.currentTimeMillis;
-          const fiber = yield* Effect.fork(worker.runOnce);
+          const fiber = yield* Effect.forkChild(worker.runOnce);
           yield* Effect.sleep('1200 millis');
           const reclaimed = yield* queue.recoverStaleDeliveries(claimedAt + 60_500);
           const processed = yield* Fiber.join(fiber);
           return { reclaimed, processed, status: yield* queue.deliveryStatus('delivery-1') };
         }).pipe(
-          Effect.provide(Logger.remove(Logger.defaultLogger)),
+          Effect.provide(Logger.layer([])),
           Effect.provide(
             services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), reactions, {
               firstRequestDelayMs: 1500,
@@ -289,7 +292,7 @@ describe('DeliveryWorker', () => {
             source: 'notification',
           });
           const worker = yield* DeliveryWorker;
-          const fiber = yield* Effect.fork(worker.runOnce);
+          const fiber = yield* Effect.forkChild(worker.runOnce);
           // Inside the first request's delay, and before the heartbeat at 1s.
           yield* Effect.sleep('300 millis');
           const now = yield* Clock.currentTimeMillis;
@@ -297,7 +300,7 @@ describe('DeliveryWorker', () => {
           const exit = yield* Effect.exit(Fiber.join(fiber));
           return { stolen, exit, status: yield* queue.deliveryStatus('delivery-1') };
         }).pipe(
-          Effect.provide(Logger.remove(Logger.defaultLogger)),
+          Effect.provide(Logger.layer([])),
           Effect.provide(
             services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), reactions, {
               firstRequestDelayMs: 1500,
@@ -335,7 +338,7 @@ describe('DeliveryWorker', () => {
             source: 'notification',
           });
           const worker = yield* DeliveryWorker;
-          const fiber = yield* Effect.fork(worker.runOnce);
+          const fiber = yield* Effect.forkChild(worker.runOnce);
           // Inside the first request's 400ms delay, so processing resumes and
           // completes well before the heartbeat at 1s ever fires.
           yield* Effect.sleep('200 millis');
@@ -344,7 +347,7 @@ describe('DeliveryWorker', () => {
           const exit = yield* Effect.exit(Fiber.join(fiber));
           return { stolen, exit, status: yield* queue.deliveryStatus('delivery-1') };
         }).pipe(
-          Effect.provide(Logger.remove(Logger.defaultLogger)),
+          Effect.provide(Logger.layer([])),
           Effect.provide(
             services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), reactions, {
               firstRequestDelayMs: 400,
@@ -458,7 +461,7 @@ describe('DeliveryWorker', () => {
             third: yield* queue.inspectDelivery('delivery-3'),
           };
         }).pipe(
-          Effect.provide(Logger.remove(Logger.defaultLogger)),
+          Effect.provide(Logger.layer([])),
           Effect.provide(
             services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), reactions, {
               requests,
@@ -497,12 +500,12 @@ describe('DeliveryWorker', () => {
             jobs: yield* queue.listJobs(10),
           };
         }).pipe(
-          Effect.provide(Logger.remove(Logger.defaultLogger)),
+          Effect.provide(Logger.layer([])),
           Effect.provide(
             services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), reactions, {
               requests,
               queue: (queue) =>
-                WorkQueue.make({
+                WorkQueue.of({
                   ...queue,
                   finishDelivery: (...args) =>
                     finishes++ === 0
@@ -611,7 +614,7 @@ describe('DeliveryWorker', () => {
               reactions,
             };
           }).pipe(
-            Effect.provide(Logger.remove(Logger.defaultLogger)),
+            Effect.provide(Logger.layer([])),
             Effect.provide(
               services(
                 Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }),
@@ -621,7 +624,7 @@ describe('DeliveryWorker', () => {
                 },
               ),
             ),
-            Effect.provide(TestContext.TestContext),
+            Effect.provide(TestClock.layer()),
           ),
         ),
       );
@@ -700,7 +703,7 @@ describe('DeliveryWorker', () => {
           yield* (yield* DeliveryWorker).runOnce;
           return { jobId, delivery: yield* queue.inspectDelivery('delivery-1') };
         }).pipe(
-          Effect.provide(Logger.remove(Logger.defaultLogger)),
+          Effect.provide(Logger.layer([])),
           Effect.provide(
             services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), reactions, {
               requests,
@@ -718,7 +721,7 @@ describe('DeliveryWorker', () => {
               ],
             }),
           ),
-          Effect.provide(TestContext.TestContext),
+          Effect.provide(TestClock.layer()),
         ),
       ),
     );
@@ -770,9 +773,7 @@ describe('DeliveryWorker', () => {
         url: 'https://github.com/edloidas/lictor/issues/1',
       },
     };
-    // `TestClock.adjust` supervises no fibers under a bare `TestContext`, so a
-    // stub parked on a real timer would let the clock warp before the cap sleep
-    // is registered. Hold on the refund: it is the last write before that sleep.
+    // The refund is the final write before the capped sleep.
     const refunded = await Effect.runPromise(Queue.unbounded<void>());
     const requests: string[] = [];
     const result = await Effect.runPromise(
@@ -788,24 +789,24 @@ describe('DeliveryWorker', () => {
           });
           const worker = yield* DeliveryWorker;
           const pass = Effect.gen(function* () {
-            const fiber = yield* Effect.fork(worker.runOnce);
+            const fiber = yield* Effect.forkChild(worker.runOnce);
             yield* Queue.take(refunded);
             yield* TestClock.adjust('59 seconds');
-            const early = yield* Fiber.poll(fiber);
+            const early = Option.fromNullishOr(fiber.pollUnsafe());
             yield* TestClock.adjust('1 second');
-            const done = yield* Fiber.poll(fiber);
+            const done = Option.fromNullishOr(fiber.pollUnsafe());
             return { early: early._tag, done: done._tag };
           });
           const passes = [yield* pass, yield* pass];
           return { passes, next: yield* queue.claimDelivery };
         }).pipe(
-          Effect.provide(Logger.remove(Logger.defaultLogger)),
+          Effect.provide(Logger.layer([])),
           Effect.provide(
             services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), [], {
               requests,
               maxQueueDepth: 1,
               queue: (queue) =>
-                WorkQueue.make({
+                WorkQueue.of({
                   ...queue,
                   retryDelivery: (...args) =>
                     queue
@@ -814,7 +815,7 @@ describe('DeliveryWorker', () => {
                 }),
             }),
           ),
-          Effect.provide(TestContext.TestContext),
+          Effect.provide(TestClock.layer()),
         ),
       ),
     );
@@ -896,7 +897,7 @@ describe('DeliveryWorker', () => {
           yield* (yield* DeliveryWorker).runOnce;
           return yield* queue.listJobs(10);
         }).pipe(
-          Effect.provide(Logger.remove(Logger.defaultLogger)),
+          Effect.provide(Logger.layer([])),
           Effect.provide(
             services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), reactions, {
               requests,
@@ -920,9 +921,9 @@ describe('DeliveryWorker', () => {
 
 describe('isTerminalFailure', () => {
   // Built from a real schema rejection rather than a lookalike object: the
-  // predicate must recognize the actual `ParseError` the decoder produces.
+  // predicate must recognize the actual `SchemaError` the decoder produces.
   const parseError = Effect.runSync(
-    Effect.flip(Schema.decodeUnknown(Schema.Struct({ login: Schema.String }))({})),
+    Effect.flip(Schema.decodeUnknownEffect(Schema.Struct({ login: Schema.String }))({})),
   );
 
   it('names parse and schema failures terminal', () => {
