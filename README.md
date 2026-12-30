@@ -109,17 +109,10 @@ so neither value alone — and the outcome is one of `Completed queued work`,
 failed`. No line carries Codex's stdout or stderr: what the agent reported is in
 the database.
 
-Every outcome that finishes a job also owes the thread a comment, and `Posted the
-outcome to the thread` is where that lands. The comment is rendered from a fixed
-template and arrives as a single message: for most outcomes the daemon's opening
-line is the whole of it. The one exception is a job that stops to ask something,
-where the agent's question follows the opening line in the same message — the
-thread cannot answer a question it was never shown. Nothing else the agent wrote
-is republished, and an outcome the daemon reached on its own — a timeout, a
-crash, an expiry, a policy refusal — carries nothing but its opening line,
-because the only text available on those paths is a diagnostic. Where the
-repository policy withholds `comment`, the outcome is kept locally and logged as
-`Outcome cannot be posted; policy forbids commenting` instead.
+The daemon acknowledges work with a reaction and replaces it with the
+configured terminal reaction. Codex writes any replies through the broker.
+While waiting for an answer the job keeps its acknowledgement. Summaries
+and error details stay local and are available through `bun cli job.show`.
 
 ## Personal Codex settings
 
@@ -143,6 +136,20 @@ for every job (32 KiB combined). Review them for secrets first.
 `LICTOR_CODEX_TOOLS` appends one trusted directory to the child PATH.
 Only put tools there that all jobs may run. Sandbox and broker restrictions
 still apply. Restart after changing preferences.
+
+For example, set `LICTOR_CODEX_SOURCE=~/.codex` and
+`LICTOR_CODEX_HOME=~/.lictor/codex`. Use the separate login below.
+Never copy or link personal credentials into the daemon home.
+
+`LICTOR_WORKSPACE=temporary` (default) checks out the clone directly.
+With `LICTOR_WORKSPACE=worktree`, each job gets a fresh clone without
+a checkout in `sessions/job-<id>/store` and a detached linked worktree
+in `checkout` beside it. This requires a repository with a commit and
+Git supporting `git worktree add --relative-paths` so retained checkouts
+remain usable after a move. Both follow the same session cleanup policy.
+Jobs share neither Git configuration nor refs with your checkout or
+each other. This still downloads one clone per job. A worktree does
+not enforce OS-level access restrictions.
 
 ## Activate repository policy
 
@@ -293,7 +300,7 @@ job retention deleted while its outbox message was still kept.
 `job.show` explains a job end to end: the recorded request and grant, each
 attempt with its timing and stored result or error, the newest 200 audit rows
 (with `auditTotal` when there are more), the mutations and their receipts, the
-retained artifacts, and the outcome message.
+retained artifacts, and the outcome delivery state.
 
 `delivery.list [limit] [owner/repo[#number]]` and `delivery.show <id>` explain a
 notification that produced no job. Each delivery carries its repository and
@@ -346,11 +353,8 @@ running. SQLite state and its WAL must be treated as one consistency boundary.
   thread produces no second job and no second reaction.
 - An eyes reaction on the triggering comment is best-effort acknowledgement, not
   a receipt: the job is committed whether or not the reaction lands.
-- The closing comment is not best-effort. It is written to an outbox in the same
-  transaction as the outcome it describes and delivered by a separate loop, so a
-  posting failure retries the comment and never reruns the agent. Each message
-  carries its own identity, which a retry matches against the thread before
-  posting a second time.
+- The daemon records the terminal reaction in the outbox transactionally
+  with the outcome. A separate loop retries delivery without rerunning Codex.
 - One daemon owns the database; worker attempts use renewable fenced leases.
 - Expired work is retried within its attempt budget, then dead-lettered.
 - Queue depth, job age, per-repository attempts, and execution duration are
