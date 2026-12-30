@@ -1328,6 +1328,37 @@ describe('qualifyNotification', () => {
     expect(work?.contextUrl).toBe('https://github.com/edloidas/sandbox/issues/7');
   });
 
+  it('stores the trusted assigner when actor is the assignee', async () => {
+    const result = await run(
+      qualifyWith({
+        deliveryId: 'delivery',
+        thread: thread({ reason: 'assign' }),
+        policy,
+        cursorMs: undefined,
+      }),
+      eventsRoute([event({ actor: { login: 'adiutriel' }, assigner: { login: 'Edloidas' } })]),
+    );
+    const work = qualified(result.exit).work;
+    expect(work?.sender).toBe('edloidas');
+    expect(work?.reasons).toEqual(['assigned']);
+  });
+
+  it.each(['stranger', 'adiutriel', '', null])(
+    'never substitutes a trusted actor for assigner "%s"',
+    async (login) => {
+      const result = await run(
+        qualifyWith({
+          deliveryId: 'delivery',
+          thread: thread({ reason: 'assign' }),
+          policy,
+          cursorMs: undefined,
+        }),
+        eventsRoute([event({ assigner: login === null ? null : { login } })]),
+      );
+      expect(qualified(result.exit).work).toBeUndefined();
+    },
+  );
+
   it('drops an assignment from an untrusted actor', async () => {
     const result = await run(
       qualifyWith({

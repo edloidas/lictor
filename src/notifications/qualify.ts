@@ -134,6 +134,7 @@ const TimelineEvent = Schema.Struct({
   id: Schema.Number,
   event: Schema.String,
   actor: Schema.optionalWith(User, { nullable: true }),
+  assigner: Schema.optional(Schema.NullOr(User)),
   assignee: Schema.optionalWith(User, { nullable: true }),
   review_requester: Schema.optionalWith(User, { nullable: true }),
   requested_reviewer: Schema.optionalWith(User, { nullable: true }),
@@ -411,7 +412,10 @@ const fetchTriggeringEvent = <E>(
   selfLogin: string,
   trusted: ReadonlySet<string>,
   since: number | undefined,
-): Effect.Effect<Schema.Schema.Type<typeof TimelineEvent> | undefined, NotificationError> =>
+): Effect.Effect<
+  { id: number; created_at: string; sender: string } | undefined,
+  NotificationError
+> =>
   Effect.gen(function* () {
     const wanted = reason === 'assign' ? 'assigned' : 'review_requested';
     const events = yield* fetchNewestFirst(
@@ -431,17 +435,21 @@ const fetchTriggeringEvent = <E>(
     });
     // Trust first, newest second: trusting the newest match lets an untrusted
     // assigner silence a trusted one with assign → unassign → assign.
-    const eligible = inWindow.filter((event) => {
-      const causer = reason === 'assign' ? event.actor?.login : event.review_requester?.login;
-      const author = normalizeLogin(causer ?? '');
-      return author !== '' && author !== selfLogin && trusted.has(author);
+    const eligible = inWindow.flatMap((event) => {
+      // GitHub can report the assignee as actor. Use actor only when assigner is absent.
+      const { assigner = event.actor } = event;
+      const causer = reason === 'assign' ? assigner : event.review_requester;
+      const sender = normalizeLogin(causer?.login ?? '');
+      return sender !== '' && sender !== selfLogin && trusted.has(sender)
+        ? [{ event, sender }]
+        : [];
     });
     const chosen = eligible.at(-1);
     if (chosen === undefined) return undefined;
     // Authority withdrawn after the trigger cancels it — acting anyway spends
     // work nobody asked for. Compared by position, not timestamp: the timeline
     // is chronological while timestamps have only second granularity.
-    const chosenIndex = events.indexOf(chosen);
+    const chosenIndex = events.indexOf(chosen.event);
     const rescinded = events.some((event, index) => {
       if (index <= chosenIndex) return false;
       return reason === 'assign'
@@ -449,7 +457,7 @@ const fetchTriggeringEvent = <E>(
         : event.event === 'review_request_removed' &&
             normalizeLogin(event.requested_reviewer?.login ?? '') === selfLogin;
     });
-    return rescinded ? undefined : chosen;
+    return rescinded ? undefined : { ...chosen.event, sender: chosen.sender };
   });
 
 const EditNode = Schema.Struct({
@@ -1052,10 +1060,7 @@ export const qualifyNotification = (input: {
       } as const;
 
       if (useAssigned && assignedEvent !== undefined) {
-        // Trust was already applied inside `fetchTriggeringEvent`.
-        const causer =
-          reason === 'assign' ? assignedEvent.actor?.login : assignedEvent.review_requester?.login;
-        const sender = normalizeLogin(causer ?? '');
+        const { sender } = assignedEvent;
         const contextKind = reason === 'assign' ? 'assigned' : 'review_requested';
         const context: ContextRef = {
           kind: contextKind,
