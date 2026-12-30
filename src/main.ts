@@ -219,6 +219,7 @@ const Application = Layer.merge(
                 now - policy.failedRetentionDays * 86_400_000,
                 now,
                 policy.approvalExpiryMs,
+                now - (policy.historyDays ?? 30) * 86_400_000,
               )
               .pipe(
                 // Interrupt-only means shutdown, as in `sweepSessions`; described

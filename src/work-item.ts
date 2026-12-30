@@ -88,6 +88,14 @@ export type TriggerRecord = {
 export type WorkItem = {
   readonly reactions?: Reactions;
   readonly guidance?: typeof Guidance.Type;
+  readonly origin?:
+    | {
+        readonly reason: 'assigned' | 'mentioned' | 'review_requested';
+        readonly source: ContextRef;
+        readonly jobId: number;
+      }
+    | 'missing'
+    | 'expired';
   readonly deliveryId: string;
   readonly interactionId: string;
   readonly repository: string;
@@ -150,6 +158,17 @@ export const TriggerRecordSchema: Schema.Schema<TriggerRecord> = Schema.Struct({
  * ! claim time.
  */
 export const WorkItemSchema: Schema.Schema<WorkItem> = Schema.Struct({
+  origin: Schema.optionalWith(
+    Schema.Union(
+      Schema.Literal('missing', 'expired'),
+      Schema.Struct({
+        reason: Schema.Literal('assigned', 'mentioned', 'review_requested'),
+        source: ContextRefSchema,
+        jobId: Schema.Number,
+      }),
+    ),
+    { exact: true },
+  ),
   deliveryId: Schema.String,
   interactionId: Schema.String,
   repository: Schema.String,

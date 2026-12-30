@@ -138,7 +138,7 @@ const processBySource: Record<
         subject === undefined
           ? []
           : yield* queue.answersTaken(thread.repository.full_name, subject.kind, subject.number);
-      const { work, answer, lastActivityAt, ignored } = yield* qualifyNotification({
+      const { work, answer, lastActivityAt, ignored, messages } = yield* qualifyNotification({
         deliveryId: stored.id,
         thread,
         policy: {
@@ -161,6 +161,16 @@ const processBySource: Record<
             }),
       });
 
+      if (subject && messages && threadPolicy.accepted && threadPolicy.execution !== 'denied') {
+        yield* queue.rememberMessages(thread.repository.full_name, subject.number, messages);
+        if (answer && parked)
+          yield* queue.rememberMessages(
+            thread.repository.full_name,
+            subject.number,
+            messages.filter((m) => m.url === answer.url),
+            parked.jobId,
+          );
+      }
       // Before the enqueue below and before the cursor advances. Fenced on the
       // question id inside the queue, so a redelivered answer resumes nothing a
       // second time.
@@ -255,6 +265,14 @@ const processBySource: Record<
             subjectKind: work.subject.kind,
             subjectNumber: work.subject.number,
             expiresAt: Date.now() + policy.livenessMs,
+            origin: {
+              jobId: enqueued.jobId,
+              source: work.context,
+              reason:
+                work.context.kind === 'assigned' || work.context.kind === 'review_requested'
+                  ? work.context.kind
+                  : 'mentioned',
+            },
           })
           .pipe(
             Effect.catchAll((error) =>

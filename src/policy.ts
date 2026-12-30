@@ -68,6 +68,7 @@ const PolicyDocument = Schema.Struct({
   ),
   retention: Schema.optional(
     Schema.Struct({
+      historyDays: Schema.optional(Schema.Number),
       completedDays: Schema.optional(Schema.Number),
       failedDays: Schema.optional(Schema.Number),
     }),
@@ -194,6 +195,7 @@ const positiveLimit = (
 };
 
 export type AutomationPolicy = {
+  readonly historyDays?: number;
   readonly completedRetentionDays: number;
   readonly failedRetentionDays: number;
   readonly maxQueueDepth: number;
@@ -355,6 +357,7 @@ const makePolicy = (
   };
 
   return {
+    historyDays: positiveDays(document.retention?.historyDays, 30, 'retention.historyDays'),
     completedRetentionDays: positiveDays(
       document.retention?.completedDays,
       30,

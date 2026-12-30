@@ -34,6 +34,7 @@ export type PendingQuestion = {
 };
 
 export type QualifiedNotification = {
+  readonly messages?: readonly TriggerRecord[];
   /** `undefined` when the thread did not become work. */
   readonly work: WorkItem | undefined;
   /**
@@ -904,7 +905,11 @@ export const qualifyNotification = (input: {
       const open = usable.filter((candidate) => !answers(candidate) && !alreadyAnswered(candidate));
       // Carried by every return past this point: an answer stands whether or
       // not the same window also produced work.
-      const answered = answer === undefined ? {} : { answer };
+      const observedAt = yield* Clock.currentTimeMillis;
+      const answered = {
+        messages: windowed.map((c) => recordOf(c, input.triggerMaxBytes, observedAt)),
+        ...(answer === undefined ? {} : { answer }),
+      };
 
       // The newest *trusted* mention triggers. Letting an untrusted one win and
       // then refusing hands every participant a mute button; self-activity is
@@ -1034,7 +1039,6 @@ export const qualifyNotification = (input: {
       const hasTrustedTrigger = assignedEvent !== undefined || mentionTrigger !== undefined;
       const useContinuation = !hasTrustedTrigger && continuationTrigger !== undefined;
 
-      const observedAt = yield* Clock.currentTimeMillis;
       const common = {
         deliveryId: input.deliveryId,
         repository,

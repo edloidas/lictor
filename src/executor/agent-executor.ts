@@ -238,6 +238,14 @@ const reasonOf = (work: WorkItem): WorkReason | undefined =>
 
 const taskBrief = (work: WorkItem): string => {
   const reason = reasonOf(work);
+  if (reason === 'continued' && typeof work.origin === 'object')
+    return (
+      '\n\n' +
+      responseCalledFor.continued(work.subject.kind) +
+      ' Original trigger: ' +
+      work.origin.reason +
+      '.'
+    );
   return reason === undefined ? '' : `\n\n${responseCalledFor[reason](work.subject.kind)}`;
 };
 
