@@ -3,6 +3,7 @@ import { HttpClientRequest } from '@effect/platform';
 import { Clock, Data, Effect, Either, Exit, Option, Schema } from 'effect';
 import { bounded } from '../bounded.ts';
 import { Policy } from '../policy.ts';
+import { followTool } from '../queue/autonomy.ts';
 import { type QueuedJob, WorkQueue } from '../queue/work-queue.ts';
 import { GitHubClient } from './client.ts';
 import { CredentialHealth } from './credential-health.ts';
@@ -12,6 +13,8 @@ import {
   grantCapabilities,
   grantedTools,
   intersectCapabilities,
+  intersectGrant,
+  mintGrant,
   operationClasses,
   publishesProse,
   toolCapabilities,
@@ -1211,7 +1214,10 @@ export class CapabilityBroker extends Effect.Service<CapabilityBroker>()('Capabi
             jsonrpc: '2.0' as const,
             id: request.id,
             result: {
-              tools: job === undefined || job.status !== 'running' ? [] : visibleTools(job),
+              tools:
+                job === undefined || job.status !== 'running'
+                  ? []
+                  : [...visibleTools(job), ...(queue.autonomy && job.grant ? [followTool] : [])],
             },
           }),
         );
@@ -1224,6 +1230,45 @@ export class CapabilityBroker extends Effect.Service<CapabilityBroker>()('Capabi
         });
       }
       const name = request.params?.name;
+      if (name === 'follow_up' && queue.autonomy) {
+        return Effect.gen(function* () {
+          const job = yield* queue.job(jobId);
+          const denied = {
+            jsonrpc: '2.0' as const,
+            id: request.id,
+            error: { code: -32000, message: 'FOLLOW_UP_DENIED' },
+          };
+          if (!job?.grant) return denied;
+          const repo = policy.forRepository(job.work.repository.toLowerCase());
+          if (
+            !repo.accepted ||
+            repo.execution !== 'automatic' ||
+            !repo.trustedSenders.includes(job.work.sender.toLowerCase())
+          )
+            return denied;
+          const grant = intersectGrant(
+            job.grant,
+            mintGrant(repo, job.work, yield* Clock.currentTimeMillis),
+          );
+          return yield* Effect.match(
+            queue.followUp(
+              jobId,
+              Number(attemptOrRequest),
+              String(workerOrRequest),
+              grant,
+              request.params?.arguments,
+            ),
+            {
+              onFailure: () => denied,
+              onSuccess: (id) => ({
+                jsonrpc: '2.0' as const,
+                id: request.id,
+                result: { content: [{ type: 'text', text: JSON.stringify({ id }) }] },
+              }),
+            },
+          );
+        });
+      }
       if (typeof name !== 'string' || !(name in toolCapabilities)) {
         return Effect.succeed({
           jsonrpc: '2.0' as const,

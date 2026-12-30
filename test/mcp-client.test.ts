@@ -10,9 +10,11 @@ import { AgentListener } from '../src/control/agent-listener.ts';
 import { CapabilityBroker } from '../src/github/capability-broker.ts';
 import { GitHubClient } from '../src/github/client.ts';
 import { CredentialHealth } from '../src/github/credential-health.ts';
+import { mintGrant } from '../src/github/grant.ts';
 import { GitHubIdentity } from '../src/github/identity.ts';
 import { Policy, parsePolicy } from '../src/policy.ts';
 import { WorkQueue } from '../src/queue/work-queue.ts';
+import { scheduleTick } from '../src/scheduler.ts';
 import type { WorkItem } from '../src/work-item.ts';
 
 const work: WorkItem = {
@@ -93,20 +95,57 @@ const session = <A, E>(
   body: (context: {
     readonly stateDir: string;
     readonly requests: readonly string[];
-  }) => Effect.Effect<A, E, AgentListener | WorkQueue | Scope.Scope>,
+  }) => Effect.Effect<
+    A,
+    E,
+    AgentListener | WorkQueue | Scope.Scope | Policy | GitHubClient | CredentialHealth
+  >,
+  autonomy = false,
+  persistentDir?: string,
 ) => {
-  const stateDir = mkdtempSync(join(tmpdir(), 'lictor-mcp-'));
+  const stateDir = persistentDir ?? mkdtempSync(join(tmpdir(), 'lictor-mcp-'));
   const requests: string[] = [];
-  const ConfigLive = Layer.succeed(LictorConfig, config(stateDir));
+  const ConfigLive = Layer.succeed(
+    LictorConfig,
+    LictorConfig.make({ ...config(stateDir), autonomousTokens: autonomy ? 100000 : 0 }),
+  );
   const client = HttpClient.make((request) => {
     requests.push(request.url);
+    if (persistentDir) {
+      const last = request.url.includes('&page=2');
+      const checks = request.url.includes('check-runs');
+      const payload = checks
+        ? {
+            total_count: 101,
+            check_runs: Array.from({ length: last ? 1 : 100 }, () => ({
+              conclusion: last ? 'failure' : 'success',
+            })),
+          }
+        : Array.from({ length: last ? 1 : 100 }, () => ({
+            created_at: '2099-01-01T00:00:00Z',
+            user: { login: last ? 'edloidas' : 'other' },
+          }));
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          Response.json(payload, {
+            headers: last ? {} : { link: '<https://api.github.test/ignored>; rel="next"' },
+          }),
+        ),
+      );
+    }
     return Effect.succeed(
       HttpClientResponse.fromWeb(
         request,
-        new Response(JSON.stringify(issueBody), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
+        new Response(
+          JSON.stringify(
+            autonomy ? { ...issueBody, updated_at: '2099-01-01T00:00:00Z' } : issueBody,
+          ),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        ),
       ),
     );
   });
@@ -130,6 +169,7 @@ const session = <A, E>(
     Policy,
     parsePolicy(
       '[defaults.capabilities]\nread = true\n[repositories]\nallow = ["edloidas/lictor"]',
+      ['edloidas'],
     ).pipe(Effect.map(Policy.make)),
   );
   const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
@@ -143,9 +183,15 @@ const session = <A, E>(
   );
   return Effect.runPromise(
     Effect.scoped(
-      body({ stateDir, requests }).pipe(Effect.provide(Layer.merge(ListenerLive, QueueLive))),
+      body({ stateDir, requests }).pipe(
+        Effect.provide(
+          Layer.mergeAll(ListenerLive, QueueLive, PolicyLive, GitHubLive, CredentialHealth.Default),
+        ),
+      ),
     ),
-  ).finally(() => rmSync(stateDir, { recursive: true, force: true }));
+  ).finally(() => {
+    if (!persistentDir) rmSync(stateDir, { recursive: true, force: true });
+  });
 };
 
 const running = Effect.gen(function* () {
@@ -244,7 +290,104 @@ const throughBridge = (path: string, lines: readonly string[]) =>
   });
 
 const notification = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' });
+it('routes follow_up through agent stdio, lease, scheduler and scoped queue', async () => {
+  await session(
+    ({ requests }) =>
+      Effect.gen(function* () {
+        const q = yield* WorkQueue;
+        const { jobId, path } = yield* running;
+        const repo = (yield* Policy).forRepository(work.repository);
+        yield* q.recordGrant(jobId, 1, q.ownerId, mintGrant(repo, work, Date.now()));
+        const call = (extra: object) =>
+          JSON.stringify({
+            ...toolsCall,
+            params: {
+              name: 'follow_up',
+              arguments: { key: 'watch', purpose: 'inspect change', event: 'change', ...extra },
+            },
+          });
+        const invoke = (extra: object) =>
+          throughBridge(path, [call(extra)]).pipe(
+            Effect.map((r) => JSON.parse(r.lines[0] ?? 'null')),
+          );
+        expect((yield* invoke({ repository: 'other/repo' })).error.message).toBe(
+          'FOLLOW_UP_DENIED',
+        );
+        expect((yield* invoke({})).result.content[0].text).toBe('{"id":2}');
+        yield* scheduleTick;
+        expect(requests).toHaveLength(0);
+        yield* q.recordUsage(
+          jobId,
+          1,
+          '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+        );
+        yield* q.complete(jobId, 1, 'done');
+        expect((yield* invoke({})).error.message).toBe('FOLLOW_UP_DENIED');
+        expect(yield* q.claim).toBeUndefined();
+        yield* scheduleTick;
+        expect(requests[0]).toContain('/repos/edloidas/lictor/issues/13');
+        expect((yield* q.claim)?.work.followUp?.parent).toBe(jobId);
+      }),
+    true,
+  );
+});
 
+it('reopens the scheduler and matches second-page replies and CI once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'waits-'));
+  try {
+    await session(
+      () =>
+        Effect.gen(function* () {
+          const q = yield* WorkQueue;
+          const { jobId } = yield* running;
+          const grant = mintGrant((yield* Policy).forRepository(work.repository), work, Date.now());
+          yield* q.recordGrant(jobId, 1, q.ownerId, grant);
+          for (const event of ['reply', 'ci_failure'])
+            yield* q.followUp(jobId, 1, q.ownerId, grant, {
+              key: event,
+              event,
+              purpose: 'check result',
+              deadline: Date.now() + 30000,
+              ...(event === 'reply' ? {} : { sha: 'a'.repeat(40) }),
+            });
+          yield* q.recordUsage(
+            jobId,
+            1,
+            '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+          );
+          yield* q.complete(jobId, 1, 'done');
+          expect(yield* q.dueTasks(Date.now())).toHaveLength(2);
+          expect(yield* q.dueTasks(Date.now())).toHaveLength(0);
+        }),
+      true,
+      dir,
+    );
+    await session(
+      ({ requests }) =>
+        Effect.gen(function* () {
+          yield* scheduleTick;
+          expect(requests.filter((url) => url.includes('&page=2'))).toHaveLength(2);
+          expect(requests).toHaveLength(4);
+        }),
+      true,
+      dir,
+    );
+    await session(
+      ({ requests }) =>
+        Effect.gen(function* () {
+          yield* scheduleTick;
+          expect(requests).toHaveLength(0);
+          const q = yield* WorkQueue;
+          expect(yield* q.backlog).toBe(2);
+          expect((yield* q.claim)?.work.followUp?.parentResult).toBe('done');
+        }),
+      true,
+      dir,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 describe('mcp-client bridge', () => {
   it('forwards a tools/call from agent stdio and writes the broker reply back', async () => {
     const result = await session(({ requests }) =>

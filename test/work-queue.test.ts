@@ -17,6 +17,7 @@ import {
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import type { Grant } from '../src/github/grant.ts';
 import { processAlive } from '../src/process-liveness.ts';
+import { probe } from '../src/queue/waits.ts';
 import {
   type CollectedArtifact,
   claimOwnerRow,
@@ -2290,6 +2291,174 @@ describe('WorkQueue', () => {
     }
   });
 
+  it('does not count children behind a parked question and retries pre-launch failures', async () => {
+    const layer = WorkQueue.DefaultWithoutDependencies.pipe(
+      Layer.provide(
+        Layer.succeed(
+          LictorConfig,
+          LictorConfig.make({ ...config(':memory:'), autonomousTokens: 100000 }),
+        ),
+      ),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const q = yield* WorkQueue;
+        yield* q.enqueue(work('root'));
+        yield* q.claim;
+        yield* q.fail(1, 1, 'clone failed', 0);
+        expect((yield* q.claim)?.attempts).toBe(2);
+        yield* q.recordGrant(1, 2, q.ownerId, grant('parent'));
+        yield* q.followUp(1, 2, q.ownerId, grant('parent'), {
+          key: 'later',
+          purpose: 'check result',
+        });
+        yield* q.park({
+          jobId: 1,
+          attemptNumber: 2,
+          repository: 'edloidas/lictor',
+          subjectNumber: 17,
+          question: 'which branch?',
+          answerers: ['edloidas'],
+          askedAt: Date.now(),
+          expiresAt: Date.now() + 3600000,
+        });
+        expect(yield* q.backlog).toBe(0);
+        expect(yield* q.claim).toBeUndefined();
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+  it('restores a scoped follow-up once and cancels outstanding siblings', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'follow-'));
+    try {
+      const layer = () =>
+        WorkQueue.DefaultWithoutDependencies.pipe(
+          Layer.provide(
+            Layer.succeed(
+              LictorConfig,
+              LictorConfig.make({ ...config(join(dir, 'db')), autonomousTokens: 100000 }),
+            ),
+          ),
+        );
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const q = yield* WorkQueue;
+          yield* q.enqueue(work('root'));
+          yield* q.claim;
+          yield* q.recordGrant(1, 1, q.ownerId, grant('parent'));
+          const create = (key: string) =>
+            q.followUp(1, 1, q.ownerId, grant('parent'), {
+              key,
+              purpose: 'check CI',
+              contextRefs: ['subject', 'parent_result'],
+            });
+          expect(yield* create('first')).toBe(2);
+          expect(yield* create('first')).toBe(2);
+          expect(
+            yield* q.followUp(1, 1, q.ownerId, grant('parent'), {
+              key: 'second',
+              purpose: 'check merge',
+              event: 'reply',
+            }),
+          ).toBe(3);
+          expect(yield* q.backlog).toBe(1);
+          expect(yield* q.claim).toBeUndefined();
+          yield* q.recordUsage(
+            1,
+            1,
+            '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+          );
+          yield* q.complete(1, 1, 'done');
+        }).pipe(Effect.provide(layer())),
+      );
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const q = yield* WorkQueue;
+          const child = yield* q.claim;
+          expect(child?.work.followUp?.parent).toBe(1);
+          expect(child?.work.followUp?.parentResult).toBe('done');
+          expect(child?.work.followUp?.contextRefs).toEqual(['subject', 'parent_result']);
+          const now = yield* Clock.currentTimeMillis;
+          const [event] = yield* q.dueTasks(now);
+          if (!event) throw new Error('lost wait');
+          expect(yield* q.fireTask(event, now)).toBe(true);
+          expect(yield* q.fireTask(event, now)).toBe(false);
+          expect(child?.grant?.fingerprint).toBe('parent');
+          yield* q.cancel(1);
+          yield* q.recordUsage(
+            2,
+            1,
+            '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+          );
+          expect((yield* q.job(2))?.status).toBe('failed');
+          expect(yield* q.claim).toBeUndefined();
+        }).pipe(Effect.provide(layer())),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it('coalesces missed timestamps, ignores replay and times out without dispatch', async () => {
+    const layer = WorkQueue.DefaultWithoutDependencies.pipe(
+      Layer.provide(
+        Layer.succeed(
+          LictorConfig,
+          LictorConfig.make({ ...config(':memory:'), autonomousTokens: 100000 }),
+        ),
+      ),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const q = yield* WorkQueue;
+        yield* q.enqueue(work('timer'));
+        yield* q.claim;
+        yield* q.recordGrant(1, 1, q.ownerId, grant('parent'));
+        const wait = (key: string, params: object) =>
+          q.followUp(1, 1, q.ownerId, grant('parent'), { key, purpose: 'check CI', ...params });
+        yield* wait('timer', { at: 10000, everyMs: 60000 });
+        yield* wait('reply', { event: 'reply', deadline: 200000 });
+        yield* wait('expired', { at: 500, deadline: 600 });
+        yield* wait('cancelled', { at: 500 });
+        yield* q.cancel(5);
+        yield* q.recordUsage(
+          1,
+          1,
+          '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+        );
+        yield* q.complete(1, 1, 'done');
+        expect(yield* q.claim).toBeUndefined();
+        yield* TestClock.adjust('150 seconds');
+        const now = yield* Clock.currentTimeMillis;
+        const due = yield* q.dueTasks(now);
+        expect((yield* q.dueTasks(now + 1)).map((r) => [r.job, r.due])).toEqual([[2, 10000]]);
+        expect(due.map((r) => r.job)).toEqual([3, 2]);
+        const [reply, timer] = due;
+        if (!timer || !reply) throw new Error();
+        expect(probe(reply).matches([])).toBe(false);
+        expect(
+          probe(reply).matches([
+            { created_at: new Date(now).toISOString(), user: { login: 'edloidas' } },
+          ]),
+        ).toBe(true);
+        expect(
+          probe({ ...reply, event: 'ci_failure' }).matches({
+            total_count: 1,
+            check_runs: [{ conclusion: 'failure' }],
+          }),
+        ).toBe(true);
+        expect(probe({ ...reply, event: 'merge' }).matches({ merged: true })).toBe(true);
+        expect(
+          probe({ ...reply, event: 'change' }).matches({ updated_at: new Date(now).toISOString() }),
+        ).toBe(true);
+        expect(yield* q.fireTask(timer, now)).toBe(true);
+        expect(yield* q.fireTask(timer, now)).toBe(false);
+        expect((yield* q.claim)?.id).toBe(2);
+        expect((yield* q.dueTasks(190000)).map((r) => r.job)).toEqual([6, 3]);
+        expect(yield* q.fireTask(reply, 200000)).toBe(false);
+        yield* q.cancel(2);
+        expect((yield* q.job(6))?.status).toBe('failed');
+      }).pipe(Effect.provide(layer), Effect.provide(TestContext.TestContext)),
+    );
+  });
   const grant = (fingerprint: string): Grant => ({
     version: 1,
     repository: 'edloidas/lictor',
