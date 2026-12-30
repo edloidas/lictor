@@ -144,6 +144,28 @@ describe('local control plane', () => {
             const queue = yield* WorkQueue;
             const health = yield* CredentialHealth;
             const enqueued = yield* queue.enqueue(work);
+            yield* queue.rememberMessages(work.repository, 14, [
+              {
+                source: { kind: 'body', number: 14 },
+                poster: 'alice',
+                text: 'shared history',
+                url: work.subject.url,
+                observedAt: 100,
+                clipped: false,
+                revision: 'initial',
+              },
+            ]);
+            const history = yield* call(server.path, {
+              command: 'history.search',
+              args: ['{"sender":"Alice"}'],
+            });
+            expect(history).toContain('shared history');
+            expect(
+              yield* call(server.path, { command: 'history.search', args: ['{"after":1}'] }),
+            ).not.toContain('shared history');
+            expect(
+              yield* call(server.path, { command: 'history.search', args: ['{"unknown":1}'] }),
+            ).toContain('CONTROL_HISTORY_INVALID');
             yield* health.suspend;
             const approved = yield* call(server.path, {
               command: 'job.approve',

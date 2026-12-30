@@ -578,6 +578,12 @@ describe('WorkQueue', () => {
           60 * 60 * 1000,
         );
         yield* TestClock.adjust('2 hours');
+        const parked = yield* queue.job(jobId);
+        const lateAnswer = yield* queue.answerQuestion({
+          jobId,
+          questionId: parked?.questionId ?? 'none',
+          answerUrl: 'https://github.com/edloidas/lictor/issues/17#issuecomment-99',
+        });
         const swept = yield* queue.maintenance(
           0,
           0,
@@ -585,6 +591,7 @@ describe('WorkQueue', () => {
           60 * 60 * 1000,
         );
         return {
+          lateAnswer,
           swept,
           question: yield* queue.job(jobId),
           approval: yield* queue.job(held.jobId),
@@ -593,6 +600,7 @@ describe('WorkQueue', () => {
       }).pipe(Effect.provide(TestContext.TestContext)),
     );
 
+    expect(result.lateAnswer).toBe(false);
     expect(result.swept.expired).toBe(2);
     // Its own outcome, not the approval one, because the thread renders it: an
     // `expired` here would tell the person who was asked that the daemon had
@@ -4598,5 +4606,113 @@ describe('WorkQueue inspection', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe('shared GitHub history', () => {
+  it('retains revisions and attribution across restart, protecting active conversations', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lictor-history-'));
+    const db = join(dir, 'history.sqlite');
+    const session = <A, E>(effect: Effect.Effect<A, E, WorkQueue>) =>
+      Effect.runPromise(Effect.scoped(Effect.provide(effect, queueLayer(db))));
+    const source = { kind: 'issue_comment', id: 101 } as const;
+    const first = {
+      source,
+      url: 'https://github.com/o/r/issues/17#issuecomment-101',
+      text: 'First version',
+      poster: 'Alice',
+      revision: 'a',
+      observedAt: 100,
+      clipped: false,
+    };
+    const edited = {
+      ...first,
+      text: 'Next version',
+      revision: 'b',
+      editor: 'Bob',
+      observedAt: 200,
+    };
+    const origin = { reason: 'mentioned', jobId: 55, source } as const;
+    const repo = work('a').repository;
+    try {
+      await session(
+        Effect.gen(function* () {
+          const q = yield* WorkQueue;
+          yield* q.rememberMessages(repo, 17, [first, first]);
+          yield* q.rememberMessages('other/repo', 17, [first]);
+          yield* q.rememberMessages(repo, 18, [first]);
+          yield* q.markLive({
+            repository: repo,
+            subjectKind: 'issue',
+            subjectNumber: 17,
+            expiresAt: Date.now() + 120000,
+            origin: { ...origin, jobId: 54 },
+          });
+          yield* q.markLive({
+            repository: repo,
+            subjectKind: 'issue',
+            subjectNumber: 17,
+            expiresAt: Date.now() + 60000,
+            origin,
+          });
+        }),
+      );
+      const job = await session(
+        Effect.gen(function* () {
+          const q = yield* WorkQueue;
+          const item = {
+            ...work('next'),
+            continuation: true,
+            reasons: ['continued'],
+            trigger: edited,
+          } as const;
+          const queued = yield* q.enqueue(item);
+          yield* q.enqueue(item);
+          return queued.jobId;
+        }),
+      );
+      await session(
+        Effect.gen(function* () {
+          const q = yield* WorkQueue;
+          expect((yield* q.job(job))?.work.origin).toEqual(origin);
+          const scope = { repository: repo.toUpperCase(), number: 17, sender: 'alice', limit: 1 };
+          const page = yield* q.history(scope);
+          expect(page.items).toMatchObject([{ text: first.text }]);
+          expect((yield* q.history({ ...scope, after: page.nextCursor })).items).toMatchObject([
+            { jobId: job, origin, editor: 'Bob' },
+          ]);
+          expect(
+            (yield* q.history({ sender: 'bob', since: 200, query: 'NEXT' })).items,
+          ).toHaveLength(1);
+          expect((yield* q.history({ until: 200 })).items).toHaveLength(3);
+          yield* q.maintenance(0, 0, Date.now(), undefined, 300);
+          expect((yield* q.history({})).items).toHaveLength(2);
+          yield* q.cancel(job);
+          yield* q.maintenance(0, 0, Date.now(), undefined, 300);
+          expect((yield* q.history({})).items).toHaveLength(0);
+        }),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it('reports missing and expired provenance', async () => {
+    await run(
+      Effect.gen(function* () {
+        const q = yield* WorkQueue;
+        for (const state of ['missing', 'expired'] as const) {
+          const item = { ...work(state), continuation: true };
+          if (state === 'expired')
+            yield* q.markLive({
+              repository: item.repository,
+              subjectNumber: 17,
+              subjectKind: 'issue',
+              expiresAt: 1,
+            });
+          const { jobId } = yield* q.enqueue(item);
+          expect((yield* q.job(jobId))?.work.origin).toBe(state);
+        }
+      }),
+    );
   });
 });

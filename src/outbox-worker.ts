@@ -83,7 +83,10 @@ export class OutboxWorker extends Effect.Service<OutboxWorker>()('OutboxWorker',
           );
           return;
         }
-        const content = outcomeReaction(message.outcome);
+        const standard = outcomeReaction(message.outcome);
+        const role = message.outcome === 'completed' ? 'completed' : 'failed';
+        const content =
+          standard === undefined ? undefined : (message.reactions?.[role] ?? standard);
         // An outcome with nothing to say leaves the acknowledgement alone. The
         // row is still owed a terminal status, so it settles here rather than
         // being claimed again every poll.
@@ -115,7 +118,14 @@ export class OutboxWorker extends Effect.Service<OutboxWorker>()('OutboxWorker',
         const target = reactionTarget(message);
         const firstAttempt = message.attempt <= 1 && message.attempts <= 1;
         yield* github
-          .reconcileReaction(message.repository, target, content, staleContents(firstAttempt))
+          .reconcileReaction(
+            message.repository,
+            target,
+            content,
+            firstAttempt && message.reactions
+              ? [message.reactions.acknowledge]
+              : staleContents(firstAttempt),
+          )
           .pipe(Effect.timeout(DELIVERY_TIMEOUT));
         yield* queue.deliverOutbox(message.id, message.attempts);
         yield* queue

@@ -3,6 +3,7 @@ import { Clock, Data, Effect, Schema } from 'effect';
 import { bounded, exceeds } from '../bounded.ts';
 import { GitHubClient } from '../github/client.ts';
 import type { IgnoreReason, IntakeNote } from '../intake-decision.ts';
+import type { Routing } from '../policy.ts';
 import type { ContextRef, TriggerRecord, WorkItem } from '../work-item.ts';
 import { type NotificationThread, subjectRef, UNMENTIONABLE_REASONS } from './thread.ts';
 
@@ -18,6 +19,7 @@ export class NotificationError extends Data.TaggedError('NotificationError')<{
 }> {}
 
 export type QualificationPolicy = {
+  readonly routingFor?: ((sender: string) => Routing) | undefined;
   /** The login the daemon authenticates as, confirmed by `GET /user`. */
   readonly selfLogin: string;
   readonly trustedSenders: readonly string[];
@@ -32,6 +34,7 @@ export type PendingQuestion = {
 };
 
 export type QualifiedNotification = {
+  readonly messages?: readonly TriggerRecord[];
   /** `undefined` when the thread did not become work. */
   readonly work: WorkItem | undefined;
   /**
@@ -690,7 +693,7 @@ export const qualifyNotification = (input: {
   readonly cursorMs: number | undefined;
   /**
    * Whether a trusted trigger has armed this thread's live window. While true,
-   * replies from participants this policy does not trust continue the work.
+   * replies from trusted participants continue the work.
    */
   readonly live?: boolean;
   /**
@@ -760,6 +763,8 @@ export const qualifyNotification = (input: {
 
       const selfLogin = normalizeLogin(input.policy.selfLogin);
       const trusted = new Set(input.policy.trustedSenders.map(normalizeLogin));
+      const allows = (sender: string, kind: 'mention' | 'assignment' | 'review' | 'reply') =>
+        trusted.has(sender) && input.policy.routingFor?.(sender)[kind] !== false;
 
       const github = yield* GitHubClient;
       const client = yield* github.authenticated;
@@ -867,7 +872,9 @@ export const qualifyNotification = (input: {
         if (candidate.ref.kind === 'body') return false;
         if (candidate.at <= question.askedAt) return false;
         const author = normalizeLogin(candidate.author);
-        return author !== selfLogin && question.answerers.includes(author);
+        return (
+          author !== selfLogin && allows(author, 'reply') && question.answerers.includes(author)
+        );
       };
       const answering = usable.reduce<(typeof usable)[number] | undefined>(
         (best, candidate) =>
@@ -898,7 +905,11 @@ export const qualifyNotification = (input: {
       const open = usable.filter((candidate) => !answers(candidate) && !alreadyAnswered(candidate));
       // Carried by every return past this point: an answer stands whether or
       // not the same window also produced work.
-      const answered = answer === undefined ? {} : { answer };
+      const observedAt = yield* Clock.currentTimeMillis;
+      const answered = {
+        messages: windowed.map((c) => recordOf(c, input.triggerMaxBytes, observedAt)),
+        ...(answer === undefined ? {} : { answer }),
+      };
 
       // The newest *trusted* mention triggers. Letting an untrusted one win and
       // then refusing hands every participant a mute button; self-activity is
@@ -917,15 +928,17 @@ export const qualifyNotification = (input: {
       const eligible = yield* Effect.filter(addressed, (candidate) =>
         candidate.body === undefined ? Effect.succeed(false) : mentions(candidate.body, selfLogin),
       );
-      const mentionTrigger = eligible.reduce<(typeof usable)[number] | undefined>(
-        (best, candidate) =>
-          best === undefined ||
-          candidate.at > best.at ||
-          (candidate.at === best.at && outranks(candidate, best))
-            ? candidate
-            : best,
-        undefined,
-      );
+      const mentionTrigger = eligible
+        .filter((candidate) => allows(normalizeLogin(candidate.author), 'mention'))
+        .reduce<(typeof usable)[number] | undefined>(
+          (best, candidate) =>
+            best === undefined ||
+            candidate.at > best.at ||
+            (candidate.at === best.at && outranks(candidate, best))
+              ? candidate
+              : best,
+          undefined,
+        );
 
       // Assignments carry no comment, so their actor comes from the timeline;
       // fetched even when a mention matched, because an untrusted participant
@@ -953,19 +966,24 @@ export const qualifyNotification = (input: {
               ref.number,
               triggerReason,
               selfLogin,
-              trusted,
+              new Set(
+                [...trusted].filter((sender) =>
+                  allows(sender, triggerReason === 'assign' ? 'assignment' : 'review'),
+                ),
+              ),
               since,
             )
           : undefined;
 
-      // While live, any non-self reply continues at continuation strength —
-      // trust was gated when the trigger armed liveness. A closed subject ends
-      // it regardless of the stored window; opening an issue is not replying.
-      const live = input.live === true && !closed;
+      // A parked question reserves ordinary replies. Disabled mentions must never fall back to replies.
+      const live = input.live === true && !closed && question === undefined;
+      const mentionsHere = new Set(eligible);
       const continuationTrigger = live
         ? open.reduce<(typeof usable)[number] | undefined>((best, candidate) => {
             if (candidate.ref.kind === 'body') return best;
-            if (normalizeLogin(candidate.author) === selfLogin) return best;
+            const sender = normalizeLogin(candidate.author);
+            if (sender === selfLogin || !allows(sender, 'reply') || mentionsHere.has(candidate))
+              return best;
             return best === undefined || candidate.at > best.at ? candidate : best;
           }, undefined)
         : undefined;
@@ -982,7 +1000,9 @@ export const qualifyNotification = (input: {
         const untrustedSenders = [
           ...new Set(
             open.flatMap((candidate) =>
-              candidate.body !== undefined && attempted.test(candidate.body)
+              !trusted.has(normalizeLogin(candidate.author)) &&
+              candidate.body !== undefined &&
+              attempted.test(candidate.body)
                 ? [normalizeLogin(candidate.author)]
                 : [],
             ),
@@ -1019,7 +1039,6 @@ export const qualifyNotification = (input: {
       const hasTrustedTrigger = assignedEvent !== undefined || mentionTrigger !== undefined;
       const useContinuation = !hasTrustedTrigger && continuationTrigger !== undefined;
 
-      const observedAt = yield* Clock.currentTimeMillis;
       const common = {
         deliveryId: input.deliveryId,
         repository,

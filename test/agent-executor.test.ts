@@ -21,6 +21,7 @@ import {
   type ProcessResult,
   ProcessRunner,
 } from '../src/executor/process-runner.ts';
+import { loadProfile } from '../src/executor/profile.ts';
 import { skillBody } from '../src/executor/skills.ts';
 import type { Grant, GrantCapabilities } from '../src/github/grant.ts';
 import { WorkQueue } from '../src/queue/work-queue.ts';
@@ -730,6 +731,85 @@ describe('buildPrompt', () => {
 });
 
 describe('AgentExecutor', () => {
+  it('rejects missing binaries, shared homes and untrusted skill paths', async () => {
+    const home = dirname(tempStatePath());
+    const source = dirname(tempStatePath());
+    const base = { binary: '', source, skills: '', sandbox: 'workspace-write', tools: '' };
+    const invalid = (options: Partial<typeof base>) =>
+      Effect.runPromise(Effect.isFailure(loadProfile({ ...base, ...options }, home)));
+    expect(await invalid({})).toBe(true);
+    writeFileSync(join(source, 'config.toml'), '');
+    writeFileSync(join(home, 'config.toml'), '');
+    expect(await invalid({ source: home })).toBe(true);
+    expect(await invalid({ binary: join(home, 'missing') })).toBe(true);
+    expect(await invalid({ skills: '../escape' })).toBe(true);
+    mkdirSync(join(source, 'skills', 'unsafe'), { recursive: true });
+    symlinkSync(join(source, 'config.toml'), join(source, 'skills', 'unsafe', 'SKILL.md'));
+    expect(await invalid({ skills: 'unsafe' })).toBe(true);
+  });
+
+  for (const personal of [false, true])
+    it(`runs isolated concurrent fake Codex jobs, personal=${personal}`, async () => {
+      const db = tempStatePath();
+      const root = dirname(db);
+      const binary = join(root, 'fake codex');
+      const source = join(root, 'source');
+      mkdirSync(join(source, 'skills', 'trusted'), { recursive: true });
+      writeFileSync(join(source, 'skills', 'trusted', 'SKILL.md'), 'trusted procedure');
+      writeFileSync(
+        join(source, 'config.toml'),
+        'model_reasoning_effort="high"\n[mcp_servers.private]\ncommand="secret-command"',
+      );
+      writeFileSync(
+        binary,
+        `#!/bin/sh
+set -eu
+test "$HOME" = "$PWD"
+test -z "\${LICTOR_GITHUB_TOKEN-}"
+printf '%s\\n' "$@" > arguments
+cat > prompt
+while [ "$1" != "-o" ]; do shift; done
+echo '${completedResult}' > "$2"
+`,
+        { mode: 0o700 },
+      );
+      const dirs = ['a', 'b'].map((name) => join(root, name));
+      for (const dir of dirs) mkdirSync(dir);
+      const cfg = LictorConfig.make({
+        ...config('codex', db),
+        codexProfile: {
+          binary,
+          source: personal ? source : '',
+          skills: personal ? 'trusted' : '',
+          sandbox: personal ? 'read-only' : 'workspace-write',
+          tools: '',
+        },
+      });
+      await Effect.runPromise(
+        Effect.flatMap(AgentExecutor, (agent) =>
+          Effect.all(
+            dirs.map((dir) => agent.execute(work, dir)),
+            { concurrency: 2 },
+          ),
+        ).pipe(
+          Effect.provide(AgentExecutor.DefaultWithoutDependencies),
+          Effect.provide(ProcessRunner.Default),
+          Effect.provideService(AgentListener, recordingListener([])),
+          Effect.provide(WorkQueue.DefaultWithoutDependencies),
+          Effect.provideService(LictorConfig, cfg),
+        ),
+      );
+      for (const dir of dirs) {
+        const args = readFileSync(join(dir, 'arguments'), 'utf8');
+        expect(args).toContain(personal ? 'read-only' : 'workspace-write');
+        expect(args).not.toContain('secret-command');
+        expect(args.includes('model_reasoning_effort="high"')).toBe(personal);
+        expect(readFileSync(join(dir, 'prompt'), 'utf8').includes('trusted procedure')).toBe(
+          personal,
+        );
+      }
+    });
+
   // The `buildPrompt` test above pins the parameter; only a whole run pins that
   // anything passes it.
   it('tells the agent which account it acts as', async () => {

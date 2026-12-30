@@ -121,6 +121,29 @@ because the only text available on those paths is a diagnostic. Where the
 repository policy withholds `comment`, the outcome is kept locally and logged as
 `Outcome cannot be posted; policy forbids commenting` instead.
 
+## Personal Codex settings
+
+The default executor runs `codex` from PATH in a temporary checkout with a
+workspace-write sandbox. Set `LICTOR_CODEX_BINARY` to an absolute executable
+path and `LICTOR_CODEX_MODEL` to choose a model. Paths support a leading
+`~/`. Use `LICTOR_CODEX_SANDBOX=read-only` for jobs that need no file edits.
+
+Keep `LICTOR_CODEX_HOME` dedicated to Lictor. Sign in there separately.
+Codex can use credentials, tools and hooks configured in this home. Every
+job of this daemon shares that authority. Use separate instances and homes
+for different trust levels.
+
+To opt in, set `LICTOR_CODEX_SOURCE` to a separate personal Codex directory.
+At startup Lictor reads only the top-level `model_reasoning_effort`,
+`model_verbosity` and `personality` preferences from its required
+`config.toml`. Personal auth, hooks and MCP servers stay out of the import.
+`LICTOR_CODEX_SKILLS` names comma-separated directories under its `skills/`.
+Their regular, symlink-free `SKILL.md` files become trusted prompt text
+for every job (32 KiB combined). Review them for secrets first.
+`LICTOR_CODEX_TOOLS` appends one trusted directory to the child PATH.
+Only put tools there that all jobs may run. Sandbox and broker restrictions
+still apply. Restart after changing preferences.
+
 ## Activate repository policy
 
 Edit `~/.lictor/policy.toml` before enabling execution. Policy names
@@ -171,9 +194,34 @@ for a person to finish, replying inside a thread, resolving one — and `merge`
 where the repository's policy allows it. `forcePush` and `deleteBranches` stay
 denied unless a specific repository asks for them.
 
+Routing fields apply in increasing priority from `defaults.routing` through
+`defaults.bySender.<login>`, repository `routing`, then repository
+`bySender.<login>`. Use lowercase logins. These rules never grant trust.
+
+```toml
+[defaults.routing]
+mention = true
+assignment = true
+review = true
+reply = true
+guidance = "default"
+reactions = { acknowledge = "eyes", completed = "rocket", failed = "confused" }
+
+[repositories.overrides."owner/repo".bySender.friend]
+review = false
+guidance = "match-language"
+```
+
+All four triggers default to enabled. A disabled mention cannot become an
+ordinary continuation. While a question is parked, only currently trusted
+answerers recorded on it with replies enabled can resume it. Other plain
+replies do nothing. Codex writes all prose. Guidance also accepts `concise`.
+Reaction overrides replace the whole table and must assign each of the three
+contents once. Jobs retain their original mapping through retries.
+
 A trusted trigger opens its thread's live window (`[limits].livenessHours`,
-default 24): while it is open — and the subject remains open — replies from any
-participant continue the work as *continuation turns*, which never reach
+default 24): while it is open — and the subject remains open — replies from trusted
+participants continue the work as *continuation turns*, which never reach
 `merge`, `forcePush`, or `deleteBranches` even where policy grants them, and
 never submit `APPROVE` or `REQUEST_CHANGES` on a review. Neither verdict is
 available on a pull request the daemon account opened either, whatever the turn.

@@ -834,7 +834,11 @@ describe('CapabilityBroker', () => {
             input: { number: 13, body: 'hello' },
           }),
         );
-        return { exit, operations: yield* queue.operationsFor(enqueued.jobId) };
+        return {
+          exit,
+          history: yield* queue.history({ number: 13 }),
+          operations: yield* queue.operationsFor(enqueued.jobId),
+        };
       }),
       `[defaults.capabilities]\nread = true\n${source}`,
       reply,
@@ -845,6 +849,7 @@ describe('CapabilityBroker', () => {
       status: 201,
       body: {
         id: 5,
+        created_at: '2026-01-01T00:00:00Z',
         node_id: 'IC_5',
         html_url: 'https://github.com/edloidas/lictor/issues/13#issuecomment-5',
         body: 'hello',
@@ -852,6 +857,9 @@ describe('CapabilityBroker', () => {
       },
     });
     expect(Exit.isSuccess(result.value.exit)).toBe(true);
+    expect(result.value.history.items).toMatchObject([
+      { text: 'hello', jobId: 1, source: { kind: 'issue_comment', id: 5 } },
+    ]);
     expect(result.value.operations).toMatchObject([
       {
         attempt: 1,
