@@ -108,7 +108,7 @@ export const sandboxSubjects = Config.string('LICTOR_SANDBOX_SUBJECTS').pipe(
     validation: (entries) =>
       entries.every(
         (entry) =>
-          /^[a-z0-9][a-z0-9-]*\/(?!\.{1,2}#)[a-z0-9_.-]+#[1-9]\d*$/.test(entry) &&
+          /^[a-z0-9][a-z0-9_-]*\/(?!\.{1,2}#)[a-z0-9_.-]+#[1-9]\d*$/.test(entry) &&
           Number.isSafeInteger(Number(entry.split('#')[1])),
       ),
   }),

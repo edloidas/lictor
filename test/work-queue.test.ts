@@ -4645,6 +4645,13 @@ describe('shared GitHub history', () => {
             repository: repo,
             subjectKind: 'issue',
             subjectNumber: 17,
+            expiresAt: Date.now() + 120000,
+            origin: { ...origin, jobId: 54 },
+          });
+          yield* q.markLive({
+            repository: repo,
+            subjectKind: 'issue',
+            subjectNumber: 17,
             expiresAt: Date.now() + 60000,
             origin,
           });

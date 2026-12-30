@@ -2350,27 +2350,42 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
      * of the turn that asked.
      */
     const answerQuestion = (input: {
+      readonly history?: {
+        repository: string;
+        number: number;
+        records: readonly import('../work-item.ts').TriggerRecord[];
+      };
       readonly jobId: number;
       readonly questionId: string;
       readonly answerUrl: string;
     }) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        return yield* attempt(
-          'answer question',
-          () =>
-            database
-              .query(
-                `UPDATE jobs
+        return yield* attempt('answer question', () =>
+          database.transaction(() => {
+            const changed =
+              database
+                .query(
+                  `UPDATE jobs
                  SET question_id = NULL, question_answerers = NULL, question_asked_at = NULL,
                      hold_expires_at = NULL,
                      ready_at = ?, available_at = ?, last_error = NULL, updated_at = ?,
                      payload = json_set(payload, '$.answerUrl', ?)
                  WHERE id = ? AND status = 'pending' AND question_id = ? AND json_valid(payload)
                    AND (hold_expires_at IS NULL OR hold_expires_at >= ?)`,
-              )
-              .run(now, now, now, input.answerUrl, input.jobId, input.questionId, now).changes ===
-            1,
+                )
+                .run(now, now, now, input.answerUrl, input.jobId, input.questionId, now).changes ===
+              1;
+            if (changed && input.history)
+              remember(
+                database,
+                input.history.repository,
+                input.history.number,
+                input.history.records,
+                input.jobId,
+              );
+            return changed;
+          })(),
         );
       });
 
@@ -2724,7 +2739,7 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
               `INSERT INTO thread_liveness (repository, subject_kind, subject_number, expires_at, origin)
                VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(repository, subject_kind, subject_number)
-                 DO UPDATE SET expires_at = excluded.expires_at, origin=excluded.origin WHERE excluded.expires_at>=thread_liveness.expires_at`,
+                 DO UPDATE SET expires_at = MAX(thread_liveness.expires_at,excluded.expires_at), origin=excluded.origin`,
             )
             .run(
               input.repository.toLowerCase(),

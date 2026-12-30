@@ -298,6 +298,7 @@ describe('sandbox intake', () => {
     for (const invalid of ['', 'owner/repo', '*/*#1', `${subject},`, `${subject},foo/bar#0`]) {
       await expect(read(invalid)).rejects.toThrow();
     }
+    expect(await read('user_org/repo#1')).toMatchObject({ value: ['user_org/repo#1'] });
     expect(await read(`${subject}, ${subject.toUpperCase()}`)).toMatchObject({ value: [subject] });
   });
   it('accepts PR subjects and suppresses invitation handling during trials', async () => {

@@ -16,7 +16,7 @@ const routingFields = {
   routing: Schema.optional(Routing),
   bySender: Schema.optional(
     Schema.Record({
-      key: Schema.String.pipe(Schema.pattern(/^[a-z0-9-]+(?:\[bot\])?$/)),
+      key: Schema.String.pipe(Schema.pattern(/^[a-z0-9_-]+(?:\[bot\])?$/)),
       value: Routing,
     }),
   ),

@@ -1,11 +1,11 @@
-import { Cause, Data, Effect, type ParseResult, Schedule } from 'effect';
+import { Cause, Clock, Data, Effect, type ParseResult, Schedule } from 'effect';
 import { isTagged } from 'effect/Predicate';
 import { LictorConfig } from './config.ts';
 import { describeCause } from './diagnostics.ts';
 import { GitHubClient } from './github/client.ts';
 import { GitHubIdentity, type GitHubIdentityError } from './github/identity.ts';
 import type { IntakeDecision } from './intake-decision.ts';
-import { type NotificationError, qualifyNotification } from './notifications/qualify.ts';
+import { NotificationError, qualifyNotification } from './notifications/qualify.ts';
 import { decodeThread, subjectRef } from './notifications/thread.ts';
 import { Policy } from './policy.ts';
 import {
@@ -130,10 +130,14 @@ const processBySource: Record<
       // the cursor moves past it. Fetched once here rather than per candidate:
       // qualification already holds the comments, and a second walk would cost
       // the delivery another round trip to say the same thing.
-      const parked =
+      const pending =
         subject === undefined
           ? undefined
           : yield* queue.pendingQuestion(thread.repository.full_name, subject.kind, subject.number);
+      const parked =
+        pending?.expiresAt !== undefined && pending.expiresAt < (yield* Clock.currentTimeMillis)
+          ? undefined
+          : pending;
       const answersTaken =
         subject === undefined
           ? []
@@ -163,13 +167,6 @@ const processBySource: Record<
 
       if (subject && messages && threadPolicy.accepted && threadPolicy.execution !== 'denied') {
         yield* queue.rememberMessages(thread.repository.full_name, subject.number, messages);
-        if (answer && parked)
-          yield* queue.rememberMessages(
-            thread.repository.full_name,
-            subject.number,
-            messages.filter((m) => m.url === answer.url),
-            parked.jobId,
-          );
       }
       // Before the enqueue below and before the cursor advances. Fenced on the
       // question id inside the queue, so a redelivered answer resumes nothing a
@@ -180,10 +177,21 @@ const processBySource: Record<
           jobId: parked.jobId,
           questionId: answer.questionId,
           answerUrl: answer.url,
+          ...(subject && messages && threadPolicy.accepted && threadPolicy.execution !== 'denied'
+            ? {
+                history: {
+                  repository: thread.repository.full_name,
+                  number: subject.number,
+                  records: messages.filter((m) => m.url === answer.url),
+                },
+              }
+            : {}),
         });
-        yield* Effect.logInfo(
-          resumed ? 'Resumed parked work on an answer' : 'Ignored a duplicate or expired answer',
-        ).pipe(
+        if (!resumed)
+          return yield* new NotificationError({
+            message: 'Question changed during qualification, retrying delivery',
+          });
+        yield* Effect.logInfo('Resumed parked work on an answer').pipe(
           Effect.annotateLogs({
             job: parked.jobId,
             delivery: stored.id,

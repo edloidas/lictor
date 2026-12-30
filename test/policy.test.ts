@@ -363,19 +363,19 @@ test('resolves routing per field without adding senders to trust', async () => {
 [defaults.routing]
 mention=false
 review=false
-[defaults.bySender.friend]
+[defaults.bySender.friend_org]
 assignment=false
 review=true
 [repositories.overrides."owner/repo".routing]
 review=false
 reply=false
-[repositories.overrides."owner/repo".bySender.friend]
+[repositories.overrides."owner/repo".bySender.friend_org]
 reply=true
 guidance="concise"
 `);
   const repo = policy.forRepository('owner/repo');
   expect(repo.trustedSenders).toEqual([]);
-  expect(repo.routingFor?.('Friend')).toEqual({
+  expect(repo.routingFor?.('Friend_org')).toEqual({
     mention: false,
     assignment: false,
     review: false,
