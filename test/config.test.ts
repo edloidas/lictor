@@ -11,14 +11,13 @@ const required = new Map([
 ]);
 
 const load = (values: Map<string, string>) =>
-  Effect.provide(LictorConfig, LictorConfig.fromRecord(Object.fromEntries(values)));
+  Effect.provide(LictorConfig, LictorConfig.fromEnv(Object.fromEntries(values)));
 
 describe('LictorConfig', () => {
   test('an explicitly empty sandbox scope cannot enable unrestricted polling', async () => {
     const values = new Map(required);
     values.set('LICTOR_SANDBOX_SUBJECTS', '');
-    const exit = await Effect.runPromiseExit(load(values));
-    expect(exit._tag).toBe('Failure');
+    await expect(Effect.runPromise(load(values))).rejects.toThrow('Expected comma-separated');
   });
 
   test('keeps the configured token out of diagnostics', async () => {
