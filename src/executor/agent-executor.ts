@@ -16,6 +16,7 @@ import {
   type ProcessResult,
   ProcessRunner,
 } from './process-runner.ts';
+import { loadProfile } from './profile.ts';
 import { bundledSkillsDir, installSkills, reviewSkillName, skillBody } from './skills.ts';
 
 export class ExecutorError extends Data.TaggedError('ExecutorError')<{
@@ -452,6 +453,7 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
       // `codex login` must be run against. Overridden by LICTOR_CODEX_HOME.
       join(config.stateDir, 'codex');
     yield* Effect.sync(() => mkdirSync(codexHome, { recursive: true, mode: 0o700 }));
+    const profile = yield* loadProfile(config.codexProfile, codexHome);
     // Fatal on failure: a review job sent without its procedure would still run,
     // and improvise the review this skill exists to pin down.
     const reviewSkillDir = join(codexHome, 'skills', reviewSkillName);
@@ -549,13 +551,14 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
             Effect.zipRight(
               processes.run({
                 command: [
-                  'codex',
+                  profile.binary,
                   'exec',
                   '--ephemeral',
                   '--color',
                   'never',
                   '--model',
                   config.codexModel,
+                  ...profile.args,
                   ...mcpArgs,
                   // ! Approvals off, not merely a sandbox: with no human here, any
                   // ! policy that answers auto-approves escalation, and an escalated
@@ -563,7 +566,7 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
                   // ! because CODEX_HOME's config.toml supplies whatever is not, and
                   // ! `--sandbox` fixes only the mode — not writable roots or network.
                   '--sandbox',
-                  'workspace-write',
+                  profile.sandbox,
                   '-c',
                   'approval_policy="never"',
                   '-c',
@@ -581,6 +584,7 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
                 cwd: workdir,
                 input: `${[
                   soul,
+                  profile.instructions,
                   buildPrompt(work, grant, config.expectedLogin, review, prior, questionWaiting),
                 ]
                   .filter(Boolean)
@@ -594,7 +598,9 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
                 // the half worth keeping.
                 stderrRetention: 'tail',
                 env: {
-                  PATH: process.env.PATH ?? '/usr/bin:/bin',
+                  PATH: [process.env.PATH ?? '/usr/bin:/bin', profile.tools]
+                    .filter(Boolean)
+                    .join(':'),
                   HOME: workdir,
                   LANG: process.env.LANG ?? 'C.UTF-8',
                   CODEX_HOME: codexHome,

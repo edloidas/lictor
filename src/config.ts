@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Config, Effect } from 'effect';
 
 const loginList = (name: string) =>
@@ -115,6 +115,16 @@ export const sandboxSubjects = Config.string('LICTOR_SANDBOX_SUBJECTS').pipe(
   Config.option,
 );
 
+const profilePath = (name: string) =>
+  Config.string(name).pipe(
+    Config.withDefault(''),
+    Config.map(expandHome),
+    Config.validate({
+      message: 'Expected an absolute path',
+      validation: (value) => !value || isAbsolute(value),
+    }),
+  );
+
 /**
  * Environment-backed configuration. Bun loads `.env` automatically, so nothing
  * here needs a dotenv shim — see `.env.example` for the expected keys.
@@ -126,8 +136,19 @@ export class LictorConfig extends Effect.Service<LictorConfig>()('LictorConfig',
   effect: Effect.gen(function* () {
     const databasePath = yield* statePath('LICTOR_DATABASE_PATH', 'lictor.sqlite');
     const subjects = yield* sandboxSubjects;
+    const binary = yield* profilePath('LICTOR_CODEX_BINARY');
+    const source = yield* profilePath('LICTOR_CODEX_SOURCE');
+    const skills = yield* Config.string('LICTOR_CODEX_SKILLS').pipe(Config.withDefault(''));
+    const sandbox = yield* Config.literal(
+      'workspace-write',
+      'read-only',
+    )('LICTOR_CODEX_SANDBOX').pipe(Config.withDefault('workspace-write' as const));
+    const tools = yield* profilePath('LICTOR_CODEX_TOOLS');
     return {
       ...(subjects._tag === 'Some' ? { sandboxSubjects: subjects.value } : {}),
+      ...(tools || sandbox === 'read-only' || binary || source || skills
+        ? { codexProfile: { binary, source, skills, sandbox, tools } }
+        : {}),
       /**
        * Personal access token for the account the daemon acts as.
        *
@@ -181,15 +202,16 @@ export class LictorConfig extends Effect.Service<LictorConfig>()('LictorConfig',
       )('LICTOR_EXECUTOR').pipe(Config.withDefault('codex' as const)),
       codexModel: yield* Config.string('LICTOR_CODEX_MODEL').pipe(
         Config.withDefault('gpt-5.6-luna'),
+        Config.validate({
+          message: 'Expected a model name',
+          validation: (value) => !!value.trim() && !value.startsWith('-'),
+        }),
       ),
       /**
        * Explicit `CODEX_HOME` for the executor. Empty falls back to a `codex`
        * directory beside the database — see `src/executor/agent-executor.ts`.
        */
-      codexHome: yield* Config.string('LICTOR_CODEX_HOME').pipe(
-        Config.withDefault(''),
-        Config.map(expandHome),
-      ),
+      codexHome: yield* profilePath('LICTOR_CODEX_HOME'),
       agentWorkdir: yield* Config.string('LICTOR_AGENT_WORKDIR').pipe(
         Config.withDefault(process.cwd()),
       ),
