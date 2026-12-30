@@ -101,15 +101,39 @@ const session = <A, E>(
     AgentListener | WorkQueue | Scope.Scope | Policy | GitHubClient | CredentialHealth
   >,
   autonomy = false,
+  persistentDir?: string,
 ) => {
-  const stateDir = mkdtempSync(join(tmpdir(), 'lictor-mcp-'));
+  const stateDir = persistentDir ?? mkdtempSync(join(tmpdir(), 'lictor-mcp-'));
   const requests: string[] = [];
   const ConfigLive = Layer.succeed(
     LictorConfig,
-    LictorConfig.make({ ...config(stateDir), autonomousTokens: autonomy ? 100 : 0 }),
+    LictorConfig.make({ ...config(stateDir), autonomousTokens: autonomy ? 100000 : 0 }),
   );
   const client = HttpClient.make((request) => {
     requests.push(request.url);
+    if (persistentDir) {
+      const last = request.url.includes('&page=2');
+      const checks = request.url.includes('check-runs');
+      const payload = checks
+        ? {
+            total_count: 101,
+            check_runs: Array.from({ length: last ? 1 : 100 }, () => ({
+              conclusion: last ? 'failure' : 'success',
+            })),
+          }
+        : Array.from({ length: last ? 1 : 100 }, () => ({
+            created_at: '2099-01-01T00:00:00Z',
+            user: { login: last ? 'edloidas' : 'other' },
+          }));
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          Response.json(payload, {
+            headers: last ? {} : { link: '<https://api.github.test/ignored>; rel="next"' },
+          }),
+        ),
+      );
+    }
     return Effect.succeed(
       HttpClientResponse.fromWeb(
         request,
@@ -165,7 +189,9 @@ const session = <A, E>(
         ),
       ),
     ),
-  ).finally(() => rmSync(stateDir, { recursive: true, force: true }));
+  ).finally(() => {
+    if (!persistentDir) rmSync(stateDir, { recursive: true, force: true });
+  });
 };
 
 const running = Effect.gen(function* () {
@@ -306,6 +332,59 @@ it('routes follow_up through agent stdio, lease, scheduler and scoped queue', as
   );
 });
 
+it('reopens the scheduler and matches second-page replies and CI once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'waits-'));
+  try {
+    await session(
+      () =>
+        Effect.gen(function* () {
+          const q = yield* WorkQueue;
+          const { jobId } = yield* running;
+          const grant = mintGrant((yield* Policy).forRepository(work.repository), work, Date.now());
+          yield* q.recordGrant(jobId, 1, q.ownerId, grant);
+          for (const event of ['reply', 'ci_failure'])
+            yield* q.followUp(jobId, 1, q.ownerId, grant, {
+              key: event,
+              event,
+              purpose: 'check result',
+              ...(event === 'reply' ? {} : { sha: 'a'.repeat(40) }),
+            });
+          yield* q.recordUsage(
+            jobId,
+            1,
+            '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+          );
+          yield* q.complete(jobId, 1, 'done');
+        }),
+      true,
+      dir,
+    );
+    await session(
+      ({ requests }) =>
+        Effect.gen(function* () {
+          yield* scheduleTick;
+          expect(requests.filter((url) => url.includes('&page=2'))).toHaveLength(2);
+          expect(requests).toHaveLength(4);
+        }),
+      true,
+      dir,
+    );
+    await session(
+      ({ requests }) =>
+        Effect.gen(function* () {
+          yield* scheduleTick;
+          expect(requests).toHaveLength(0);
+          const q = yield* WorkQueue;
+          expect(yield* q.backlog).toBe(2);
+          expect((yield* q.claim)?.work.followUp?.parentResult).toBe('done');
+        }),
+      true,
+      dir,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 describe('mcp-client bridge', () => {
   it('forwards a tools/call from agent stdio and writes the broker reply back', async () => {
     const result = await session(({ requests }) =>

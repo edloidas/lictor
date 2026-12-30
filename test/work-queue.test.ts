@@ -2291,6 +2291,42 @@ describe('WorkQueue', () => {
     }
   });
 
+  it('does not count children behind a parked question and retries pre-launch failures', async () => {
+    const layer = WorkQueue.DefaultWithoutDependencies.pipe(
+      Layer.provide(
+        Layer.succeed(
+          LictorConfig,
+          LictorConfig.make({ ...config(':memory:'), autonomousTokens: 100000 }),
+        ),
+      ),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const q = yield* WorkQueue;
+        yield* q.enqueue(work('root'));
+        yield* q.claim;
+        yield* q.fail(1, 1, 'clone failed', 0);
+        expect((yield* q.claim)?.attempts).toBe(2);
+        yield* q.recordGrant(1, 2, q.ownerId, grant('parent'));
+        yield* q.followUp(1, 2, q.ownerId, grant('parent'), {
+          key: 'later',
+          purpose: 'check result',
+        });
+        yield* q.park({
+          jobId: 1,
+          attemptNumber: 2,
+          repository: 'edloidas/lictor',
+          subjectNumber: 17,
+          question: 'which branch?',
+          answerers: ['edloidas'],
+          askedAt: Date.now(),
+          expiresAt: Date.now() + 3600000,
+        });
+        expect(yield* q.backlog).toBe(0);
+        expect(yield* q.claim).toBeUndefined();
+      }).pipe(Effect.provide(layer)),
+    );
+  });
   it('restores a scoped follow-up once and cancels outstanding siblings', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'follow-'));
     try {
@@ -2299,7 +2335,7 @@ describe('WorkQueue', () => {
           Layer.provide(
             Layer.succeed(
               LictorConfig,
-              LictorConfig.make({ ...config(join(dir, 'db')), autonomousTokens: 100 }),
+              LictorConfig.make({ ...config(join(dir, 'db')), autonomousTokens: 100000 }),
             ),
           ),
         );
@@ -2310,7 +2346,11 @@ describe('WorkQueue', () => {
           yield* q.claim;
           yield* q.recordGrant(1, 1, q.ownerId, grant('parent'));
           const create = (key: string) =>
-            q.followUp(1, 1, q.ownerId, grant('parent'), { key, purpose: 'check CI' });
+            q.followUp(1, 1, q.ownerId, grant('parent'), {
+              key,
+              purpose: 'check CI',
+              contextRefs: ['subject', 'parent_result'],
+            });
           expect(yield* create('first')).toBe(2);
           expect(yield* create('first')).toBe(2);
           expect(
@@ -2320,6 +2360,7 @@ describe('WorkQueue', () => {
               event: 'reply',
             }),
           ).toBe(3);
+          expect(yield* q.backlog).toBe(1);
           expect(yield* q.claim).toBeUndefined();
           yield* q.recordUsage(
             1,
@@ -2334,6 +2375,8 @@ describe('WorkQueue', () => {
           const q = yield* WorkQueue;
           const child = yield* q.claim;
           expect(child?.work.followUp?.parent).toBe(1);
+          expect(child?.work.followUp?.parentResult).toBe('done');
+          expect(child?.work.followUp?.contextRefs).toEqual(['subject', 'parent_result']);
           const now = yield* Clock.currentTimeMillis;
           const [event] = yield* q.dueTasks(now);
           if (!event) throw new Error('lost wait');
@@ -2359,7 +2402,7 @@ describe('WorkQueue', () => {
       Layer.provide(
         Layer.succeed(
           LictorConfig,
-          LictorConfig.make({ ...config(':memory:'), autonomousTokens: 100 }),
+          LictorConfig.make({ ...config(':memory:'), autonomousTokens: 100000 }),
         ),
       ),
     );
@@ -2386,6 +2429,7 @@ describe('WorkQueue', () => {
         yield* TestClock.adjust('150 seconds');
         const now = yield* Clock.currentTimeMillis;
         const due = yield* q.dueTasks(now);
+        expect((yield* q.dueTasks(now + 1)).map((r) => [r.job, r.due])).toEqual([[2, 10000]]);
         expect(due.map((r) => r.job)).toEqual([3, 2]);
         const [reply, timer] = due;
         if (!timer || !reply) throw new Error();

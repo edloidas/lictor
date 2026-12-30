@@ -1,4 +1,4 @@
-import { Clock, Effect } from 'effect';
+import { Clock, Effect, Schema } from 'effect';
 import { GitHubClient } from './github/client.ts';
 import { CredentialHealth } from './github/credential-health.ts';
 import { Policy } from './policy.ts';
@@ -10,8 +10,8 @@ export const scheduleTick = Effect.gen(function* () {
   const health = yield* CredentialHealth;
   const policy = yield* Policy;
   const github = yield* GitHubClient;
-  const rows = yield* q.dueTasks(yield* Clock.currentTimeMillis);
   if (!q.autonomy || (yield* health.isRejected)) return;
+  const rows = yield* q.dueTasks(yield* Clock.currentTimeMillis);
   for (const row of rows) {
     yield* Effect.gen(function* () {
       if (row.event) {
@@ -26,12 +26,31 @@ export const scheduleTick = Effect.gen(function* () {
           !repo.trustedSenders.includes(work.sender.toLowerCase())
         )
           return;
-        const response = yield* (yield* github.authenticated)
-          .get(path)
-          .pipe(Effect.timeout('10 seconds'));
-        if (response.status !== 200) return;
-        const data = yield* response.json.pipe(Effect.timeout('10 seconds'));
-        if (!(yield* Effect.try(() => matches(data)))) return;
+        const checks: unknown[] = [];
+        for (let page = 1; ; page++) {
+          if ((yield* Clock.currentTimeMillis) >= row.deadline) return;
+          const response = yield* (yield* github.authenticated)
+            .get(page === 1 ? path : `${path}&page=${page}`)
+            .pipe(Effect.timeout('10 seconds'));
+          if (response.status !== 200) return;
+          const data = yield* response.json.pipe(Effect.timeout('10 seconds'));
+          const more = response.headers.link?.includes('rel="next"');
+          if (row.event?.startsWith('ci_')) {
+            const decoded = yield* Schema.decodeUnknown(
+              Schema.Struct({
+                total_count: Schema.NonNegativeInt,
+                check_runs: Schema.Array(Schema.Unknown),
+              }),
+            )(data);
+            checks.push(...decoded.check_runs);
+            if (row.event === 'ci_failure' && (yield* Effect.try(() => matches(data)))) break;
+            if (more) continue;
+            if (!(yield* Effect.try(() => matches({ ...decoded, check_runs: checks })))) return;
+            break;
+          }
+          if (yield* Effect.try(() => matches(data))) break;
+          if (row.event !== 'reply' || !more) return;
+        }
       }
       yield* q.fireTask(row, yield* Clock.currentTimeMillis);
     }).pipe(Effect.catchAll(() => Effect.logWarning('Task condition unavailable')));

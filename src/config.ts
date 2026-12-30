@@ -203,8 +203,8 @@ export class LictorConfig extends Effect.Service<LictorConfig>()('LictorConfig',
       ...({
         autonomousTokens: yield* Config.integer('LICTOR_ROOT_TOKENS').pipe(
           Config.validate({
-            message: 'Expected a nonnegative token limit',
-            validation: (n) => Number.isSafeInteger(n) && n >= 0,
+            message: 'LICTOR_ROOT_TOKENS must be zero or at least 50000',
+            validation: (n) => Number.isSafeInteger(n) && (n === 0 || n >= 50000),
           }),
           Config.withDefault(0),
         ),

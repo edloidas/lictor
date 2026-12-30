@@ -563,6 +563,19 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
               timeoutMs: budgetMs,
             }),
             Effect.zipRight(
+              config.autonomousTokens && jobId !== undefined && attemptNumber !== undefined
+                ? queue.markLaunch(jobId, attemptNumber).pipe(
+                    Effect.mapError(
+                      () =>
+                        new ExecutorError({
+                          message: 'Missing launch reservation',
+                          retryable: false,
+                        }),
+                    ),
+                  )
+                : Effect.void,
+            ),
+            Effect.zipRight(
               processes.run({
                 command: [
                   profile.binary,
@@ -666,7 +679,6 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
               config.autonomousTokens &&
               jobId !== undefined &&
               attemptNumber !== undefined &&
-              result.exitCode === 0 &&
               !result.stdoutTruncated
                 ? queue
                     .recordUsage(jobId, attemptNumber, result.stdout)
