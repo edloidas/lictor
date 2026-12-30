@@ -24,7 +24,7 @@ import { supervisor } from './supervision.ts';
 import { Worker } from './worker.ts';
 import { DiskStat, RepositoryWorkspace } from './workspace/repository-workspace.ts';
 
-const ConfigLive = LictorConfig.live;
+const ConfigLive = LictorConfig.layer;
 const PolicyLive = Policy.layer.pipe(Layer.provide(ConfigLive));
 const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
 const CredentialLive = GitHubCredential.layer.pipe(Layer.provide(ConfigLive));

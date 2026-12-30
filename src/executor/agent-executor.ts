@@ -43,7 +43,11 @@ export type ExecutorResult = Schema.Schema.Type<typeof ExecutorResult>;
  * with `strict: true`, so every field is required and extra keys are forbidden.
  */
 const resultJsonSchema = (): string => {
-  const { type, properties } = Schema.toJsonSchemaDocument(ExecutorResult).schema;
+  const { schema, definitions } = Schema.toJsonSchemaDocument(ExecutorResult);
+  const { type, properties } = schema;
+  if (type !== 'object' || properties === undefined || Object.keys(definitions).length > 0) {
+    throw new Error('Codex requires an inline result schema');
+  }
   return JSON.stringify({
     type,
     properties,
@@ -487,12 +491,17 @@ const makeAgentExecutor = Effect.gen(function* () {
   // ! and reports it as the agent's failure.
   const runsDir = join(runsRoot, String(process.pid));
   const schemaPath = join(config.stateDir, 'result-schema.json');
+  const outputSchema = yield* Effect.try({
+    try: resultJsonSchema,
+    catch: (cause) =>
+      new ExecutorError({ message: 'Invalid Codex result schema', retryable: false, cause }),
+  });
   yield* Effect.sync(() => {
     // Our own number can only be our own restart — `bun --watch` replaces the
     // image in place and keeps the pid — so anything under it is ours to drop.
     rmSync(runsDir, { recursive: true, force: true });
     mkdirSync(runsDir, { recursive: true, mode: 0o700 });
-    writeFileSync(schemaPath, resultJsonSchema(), { mode: 0o600 });
+    writeFileSync(schemaPath, outputSchema, { mode: 0o600 });
   });
   yield* sweepDeadRuns(runsRoot);
   // Operator-authored standing instructions — the one trusted prose in the
@@ -639,7 +648,7 @@ const makeAgentExecutor = Effect.gen(function* () {
 
     return Effect.acquireUseRelease(
       // ! `Effect.try`, never `Effect.sync`: a defect passes through the
-      // ! mapError below and the worker's `Effect.either` to the supervisor,
+      // ! mapError below and the worker's `Effect.result` to the supervisor,
       // ! which stops the daemon over one job.
       Effect.try({
         try: () => mkdtempSync(join(runsDir, 'run-')),

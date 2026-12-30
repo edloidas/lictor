@@ -26,11 +26,11 @@ const decode = Schema.decodeUnknownSync(WorkItemSchema);
 
 test('preserves the stored Effect 3 work payload including approval and clipping flags', () => {
   const payload: unknown = JSON.parse(storedV3);
-  expect(payload).toEqual(decode(payload));
+  expect(payload).toStrictEqual(decode(payload));
 });
 
 test('still accepts older jobs without context or trigger and enforces the instruction bound', () => {
   const { context, trigger, ...legacy } = decode(JSON.parse(storedV3));
-  expect(decode(legacy)).toEqual(legacy);
+  expect(decode(legacy)).toStrictEqual(legacy);
   expect(() => decode({ ...legacy, operatorInstruction: 'a'.repeat(8193) })).toThrow();
 });

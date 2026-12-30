@@ -291,16 +291,24 @@ const makeLictorConfig = Effect.gen(function* () {
     ),
   };
 });
+// ! Treating an empty sandbox scope as absent would enable every subject.
+const environment = ConfigProvider.layer(ConfigProvider.fromEnv({ preserveEmptyStrings: true }));
+
 export class LictorConfig extends Context.Service<
   LictorConfig,
   Effect.Success<typeof makeLictorConfig>
 >()('LictorConfig') {
-  static readonly layer = Layer.effect(LictorConfig, makeLictorConfig);
-  // ! Treating an empty sandbox scope as absent would enable every subject.
-  static readonly live = LictorConfig.layer.pipe(
-    Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ preserveEmptyStrings: true }))),
+  static readonly layer = Layer.effect(LictorConfig, makeLictorConfig).pipe(
+    Layer.provide(environment),
   );
+
+  static fromRecord(values: Record<string, string>) {
+    const provider = ConfigProvider.fromEnvRecord(values, { preserveEmptyStrings: true });
+    return Layer.effect(LictorConfig, makeLictorConfig).pipe(
+      Layer.provide(ConfigProvider.layer(provider)),
+    );
+  }
 }
 
 /** Port to bind. Read outside the service so the server layer can build with it. */
-export const port = Config.Int('PORT').pipe(Config.withDefault(3000));
+export const port = Config.Int('PORT').pipe(Config.withDefault(3000), Effect.provide(environment));

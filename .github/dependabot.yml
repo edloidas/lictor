@@ -36,7 +36,7 @@ updates:
       effect:
         patterns:
           - "effect"
-          - "@effect/platform-bun"
+          - "@effect/*"
     # Keep the same release age as bunfig.toml.
     cooldown:
       default-days: 3

@@ -142,7 +142,7 @@ const makeGitHubIdentity = Effect.gen(function* () {
             )
           : Effect.void,
       ),
-      // No attempt or elapsed limit on purpose — see the class comment.
+      // No attempt or elapsed limit on purpose — see makeGitHubIdentity.
       Effect.retry({
         while: (error: GitHubIdentityError) => error.transient === true,
         schedule: Schedule.forever,

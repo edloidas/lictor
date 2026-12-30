@@ -69,4 +69,4 @@ const Main = Effect.gen(function* () {
   });
 });
 
-BunRuntime.runMain(Main.pipe(Effect.provide(LictorConfig.live)));
+BunRuntime.runMain(Main.pipe(Effect.provide(LictorConfig.layer)));

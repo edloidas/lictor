@@ -10,7 +10,7 @@ const sources = (dir: string): string[] =>
     .map((name) => join(dir, name));
 
 describe('service wiring in tests', () => {
-  test('only the production entry point installs the network client', () => {
+  test('only the production entry point references FetchHttpClient', () => {
     const wired = [...sources('src'), ...sources('test')].filter((file) => {
       if (file === join('test', 'service-wiring.test.ts')) return false;
       return /\bFetchHttpClient\b/.test(readFileSync(join(root, file), 'utf8'));

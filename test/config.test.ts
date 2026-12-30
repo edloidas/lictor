@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ConfigProvider, Effect, Layer } from 'effect';
+import { Effect } from 'effect';
 import { LictorConfig, legacyStateConflict } from '../src/config.ts';
 
 const required = new Map([
@@ -11,18 +11,16 @@ const required = new Map([
 ]);
 
 const load = (values: Map<string, string>) =>
-  Effect.provide(
-    LictorConfig,
-    LictorConfig.layer.pipe(
-      Layer.provide(
-        ConfigProvider.layer(
-          ConfigProvider.fromEnvRecord(Object.fromEntries(values), { preserveEmptyStrings: true }),
-        ),
-      ),
-    ),
-  );
+  Effect.provide(LictorConfig, LictorConfig.fromRecord(Object.fromEntries(values)));
 
 describe('LictorConfig', () => {
+  test('an explicitly empty sandbox scope cannot enable unrestricted polling', async () => {
+    const values = new Map(required);
+    values.set('LICTOR_SANDBOX_SUBJECTS', '');
+    const exit = await Effect.runPromiseExit(load(values));
+    expect(exit._tag).toBe('Failure');
+  });
+
   test('keeps the configured token out of diagnostics', async () => {
     const config = await Effect.runPromise(load(required));
     expect(String(config.githubToken)).not.toContain('test-token');
