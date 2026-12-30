@@ -578,6 +578,12 @@ describe('WorkQueue', () => {
           60 * 60 * 1000,
         );
         yield* TestClock.adjust('2 hours');
+        const parked = yield* queue.job(jobId);
+        const lateAnswer = yield* queue.answerQuestion({
+          jobId,
+          questionId: parked?.questionId ?? 'none',
+          answerUrl: 'https://github.com/edloidas/lictor/issues/17#issuecomment-99',
+        });
         const swept = yield* queue.maintenance(
           0,
           0,
@@ -585,6 +591,7 @@ describe('WorkQueue', () => {
           60 * 60 * 1000,
         );
         return {
+          lateAnswer,
           swept,
           question: yield* queue.job(jobId),
           approval: yield* queue.job(held.jobId),
@@ -593,6 +600,7 @@ describe('WorkQueue', () => {
       }).pipe(Effect.provide(TestContext.TestContext)),
     );
 
+    expect(result.lateAnswer).toBe(false);
     expect(result.swept.expired).toBe(2);
     // Its own outcome, not the approval one, because the thread renders it: an
     // `expired` here would tell the person who was asked that the daemon had

@@ -194,9 +194,34 @@ for a person to finish, replying inside a thread, resolving one — and `merge`
 where the repository's policy allows it. `forcePush` and `deleteBranches` stay
 denied unless a specific repository asks for them.
 
+Routing fields apply in increasing priority from `defaults.routing` through
+`defaults.bySender.<login>`, repository `routing`, then repository
+`bySender.<login>`. Use lowercase logins. These rules never grant trust.
+
+```toml
+[defaults.routing]
+mention = true
+assignment = true
+review = true
+reply = true
+guidance = "default"
+reactions = { acknowledge = "eyes", completed = "rocket", failed = "confused" }
+
+[repositories.overrides."owner/repo".bySender.friend]
+review = false
+guidance = "match-language"
+```
+
+All four triggers default to enabled. A disabled mention cannot become an
+ordinary continuation. While a question is parked, only currently trusted
+answerers recorded on it with replies enabled can resume it. Other plain
+replies do nothing. Codex writes all prose. Guidance also accepts `concise`.
+Reaction overrides replace the whole table and must assign each of the three
+contents once. Jobs retain their original mapping through retries.
+
 A trusted trigger opens its thread's live window (`[limits].livenessHours`,
-default 24): while it is open — and the subject remains open — replies from any
-participant continue the work as *continuation turns*, which never reach
+default 24): while it is open — and the subject remains open — replies from trusted
+participants continue the work as *continuation turns*, which never reach
 `merge`, `forcePush`, or `deleteBranches` even where policy grants them, and
 never submit `APPROVE` or `REQUEST_CHANGES` on a review. Neither verdict is
 available on a pull request the daemon account opened either, whatever the turn.

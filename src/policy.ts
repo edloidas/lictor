@@ -1,6 +1,26 @@
 import { Data, Effect, Schema } from 'effect';
 import { LictorConfig } from './config.ts';
 
+import { Guidance, Reactions } from './work-item.ts';
+
+const Routing = Schema.Struct({
+  mention: Schema.optional(Schema.Boolean),
+  assignment: Schema.optional(Schema.Boolean),
+  review: Schema.optional(Schema.Boolean),
+  reply: Schema.optional(Schema.Boolean),
+  guidance: Schema.optional(Guidance),
+  reactions: Schema.optional(Reactions),
+});
+export type Routing = typeof Routing.Type;
+const routingFields = {
+  routing: Schema.optional(Routing),
+  bySender: Schema.optional(
+    Schema.Record({
+      key: Schema.String.pipe(Schema.pattern(/^[a-z0-9-]+(?:\[bot\])?$/)),
+      value: Routing,
+    }),
+  ),
+};
 const Execution = Schema.Literal('automatic', 'approval', 'denied');
 const Clone = Schema.Literal('allowed', 'denied');
 const Capabilities = Schema.Struct({
@@ -20,6 +40,7 @@ const Costs = Schema.Struct({
   maxDurationMinutes: Schema.optional(Schema.Number),
 });
 const RepositoryOverride = Schema.Struct({
+  ...routingFields,
   execution: Schema.optional(Execution),
   clone: Schema.optional(Clone),
   capabilities: Schema.optional(Capabilities),
@@ -30,6 +51,7 @@ const RepositoryOverride = Schema.Struct({
 const PolicyDocument = Schema.Struct({
   defaults: Schema.optional(
     Schema.Struct({
+      ...routingFields,
       execution: Schema.optional(Execution),
       clone: Schema.optional(Clone),
       capabilities: Schema.optional(Capabilities),
@@ -55,7 +77,7 @@ const PolicyDocument = Schema.Struct({
       maxQueueDepth: Schema.optional(Schema.Number),
       maxJobAgeMinutes: Schema.optional(Schema.Number),
       costs: Schema.optional(Costs),
-      /** How long a thread stays open to replies from untrusted participants. */
+      /** How long a thread stays open to replies from trusted participants. */
       livenessHours: Schema.optional(Schema.Number),
       /** How long a job waits for an operator's approval before expiring. */
       approvalExpiryHours: Schema.optional(Schema.Number),
@@ -69,6 +91,7 @@ type PolicyDocument = Schema.Schema.Type<typeof PolicyDocument>;
 export type Capabilities = Required<Schema.Schema.Type<typeof Capabilities>>;
 
 export type RepositoryPolicy = {
+  readonly routingFor?: (sender: string) => Routing;
   readonly repository: string;
   readonly accepted: boolean;
   readonly execution: 'automatic' | 'approval' | 'denied';
@@ -175,7 +198,7 @@ export type AutomationPolicy = {
   readonly failedRetentionDays: number;
   readonly maxQueueDepth: number;
   readonly maxJobAgeMs: number;
-  /** How long a trusted trigger keeps its thread open to untrusted replies. */
+  /** How long a trusted trigger keeps its thread open to trusted replies. */
   readonly livenessMs: number;
   /**
    * How long a job may wait for an operator's approval. Separate from
@@ -306,6 +329,15 @@ const makePolicy = (
       clone: thirdParty ? 'denied' : (override?.clone ?? defaults?.clone ?? 'denied'),
       capabilities,
       trustedSenders,
+      routingFor: (sender: string) => {
+        const login = sender.trim().toLowerCase();
+        return {
+          ...defaults?.routing,
+          ...defaults?.bySender?.[login],
+          ...override?.routing,
+          ...override?.bySender?.[login],
+        };
+      },
       maxAttempts: positiveLimit(
         override?.costs?.maxAttempts,
         defaultMaxAttempts,

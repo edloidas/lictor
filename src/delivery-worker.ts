@@ -59,8 +59,9 @@ const acknowledge = (work: WorkItem, context: ContextRef, jobId: number) =>
   Effect.gen(function* () {
     const github = yield* GitHubClient;
     const queue = yield* WorkQueue;
-    const input = JSON.stringify({ target: context, content: 'eyes' });
-    const outcome = yield* github.addReaction(work.repository, context, 'eyes').pipe(
+    const content = work.reactions?.acknowledge ?? 'eyes';
+    const input = JSON.stringify({ target: context, content });
+    const outcome = yield* github.addReaction(work.repository, context, content).pipe(
       Effect.as('ok'),
       Effect.catchAll((error) =>
         Effect.logWarning('Could not acknowledge queued work').pipe(
@@ -140,7 +141,11 @@ const processBySource: Record<
       const { work, answer, lastActivityAt, ignored } = yield* qualifyNotification({
         deliveryId: stored.id,
         thread,
-        policy: { selfLogin: login, trustedSenders: threadPolicy.trustedSenders },
+        policy: {
+          selfLogin: login,
+          trustedSenders: threadPolicy.accepted ? threadPolicy.trustedSenders : [],
+          routingFor: threadPolicy.routingFor,
+        },
         cursorMs,
         live,
         answersTaken,
@@ -167,7 +172,7 @@ const processBySource: Record<
           answerUrl: answer.url,
         });
         yield* Effect.logInfo(
-          resumed ? 'Resumed parked work on an answer' : 'Ignored a duplicate answer',
+          resumed ? 'Resumed parked work on an answer' : 'Ignored a duplicate or expired answer',
         ).pipe(
           Effect.annotateLogs({
             job: parked.jobId,
@@ -204,9 +209,15 @@ const processBySource: Record<
         return { decision: 'ignored', reason: 'policy_denied', ...answered };
       }
 
+      const routing = repositoryPolicy.routingFor?.(work.sender);
+      const routed = {
+        ...work,
+        ...(routing?.reactions ? { reactions: routing.reactions } : {}),
+        ...(routing?.guidance ? { guidance: routing.guidance } : {}),
+      };
       const enqueued = yield* queue.enqueue(
         {
-          ...work,
+          ...routed,
           ...(repositoryPolicy.execution === 'approval' ? { approvalRequired: true } : {}),
         },
         policy.maxQueueDepth,
@@ -230,10 +241,10 @@ const processBySource: Record<
 
       // Fresh inserts only: a replayed notification must not acknowledge twice.
       if (enqueued.inserted && work.context !== undefined) {
-        yield* acknowledge(work, work.context, enqueued.jobId);
+        yield* acknowledge(routed, work.context, enqueued.jobId);
       }
 
-      // ! Armed by triggering turns only, never by continuations: an untrusted
+      // ! Armed by triggering turns only, never by continuations: a follow-up
       // ! reply must not extend anyone's live window. Best-effort like the
       // ! acknowledgement — the job is already committed, so arming must not
       // ! burn the delivery's attempt budget.

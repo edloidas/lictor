@@ -108,6 +108,7 @@ const deliverOnce = (options: {
   readonly replies: readonly Reply[];
   /** Passes before the send, each one spending an attempt. */
   readonly priorAttempts?: number;
+  readonly snapshot?: WorkItem;
   /** Latch the credential before the pass, as a prior 401 would have. */
   readonly credentialRejected?: boolean;
   /** Retry the job mid-flight, cancelling the row the sender already claimed. */
@@ -183,7 +184,7 @@ const deliverOnce = (options: {
         const health = yield* CredentialHealth;
         if (options.credentialRejected === true) yield* health.suspend;
         if (options.delivery !== undefined) {
-          const { jobId } = yield* queue.enqueue(work);
+          const { jobId } = yield* queue.enqueue(options.snapshot ?? work);
           const claimed = yield* queue.claim;
           // `job.retry` only accepts a failed job, so the supersede case has to
           // finish this one the way the reviewer's scenario does.
@@ -234,6 +235,29 @@ const completed: OutcomeDelivery = {
 };
 
 describe('OutboxWorker', () => {
+  it.each([0, 1])(
+    'keeps the original roles under a new default policy after %i attempts',
+    async (priorAttempts) => {
+      const result = await deliverOnce({
+        delivery: completed,
+        priorAttempts,
+        snapshot: {
+          ...work,
+          reactions: { acknowledge: 'rocket', completed: 'eyes', failed: 'confused' },
+        },
+        replies: [
+          { status: 200, body: { id: 1 } },
+          { status: 200, body: { id: 2 } },
+          { status: 204 },
+          { status: 200, body: { id: 3 } },
+          { status: 204 },
+        ],
+      });
+      expect(result.bodies[0]).toBe(JSON.stringify({ content: 'eyes' }));
+      expect(result.bodies[1]).toBe(JSON.stringify({ content: 'rocket' }));
+      expect(result.message?.status).toBe('delivered');
+    },
+  );
   it('resolves the acknowledgement to the outcome reaction', async () => {
     const result = await deliverOnce({
       delivery: completed,

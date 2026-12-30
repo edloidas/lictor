@@ -1,10 +1,21 @@
 import { Schema } from 'effect';
 
+const Reaction = Schema.Literal('eyes', 'rocket', 'confused');
+export const Reactions = Schema.Struct({
+  acknowledge: Reaction,
+  completed: Reaction,
+  failed: Reaction,
+}).pipe(
+  Schema.filter((r) => new Set(Object.values(r)).size === 3 || 'Reaction roles must be distinct'),
+);
+export type Reactions = typeof Reactions.Type;
+export const Guidance = Schema.Literal('default', 'concise', 'match-language');
+
 /**
  * Why an item qualified. One job can carry several — an assignment whose body
  * also mentions her is one activity window, not two. `continued` marks a turn
  * that keeps already-triggered work going rather than starting any: it comes
- * from a reply this policy does not trust, allowed only while the thread is
+ * from a reply a trusted participant wrote, allowed only while the thread is
  * live, and carries narrower capabilities than a triggering turn.
  */
 export type WorkReason = 'assigned' | 'mentioned' | 'review_requested' | 'continued';
@@ -75,6 +86,8 @@ export type TriggerRecord = {
 };
 
 export type WorkItem = {
+  readonly reactions?: Reactions;
+  readonly guidance?: typeof Guidance.Type;
   readonly deliveryId: string;
   readonly interactionId: string;
   readonly repository: string;
@@ -141,6 +154,8 @@ export const WorkItemSchema: Schema.Schema<WorkItem> = Schema.Struct({
   interactionId: Schema.String,
   repository: Schema.String,
   approvalRequired: Schema.optionalWith(Schema.Boolean, { exact: true }),
+  reactions: Schema.optionalWith(Reactions, { exact: true }),
+  guidance: Schema.optionalWith(Guidance, { exact: true }),
   continuation: Schema.optionalWith(Schema.Boolean, { exact: true }),
   sender: Schema.String,
   targets: Schema.Array(Schema.String),

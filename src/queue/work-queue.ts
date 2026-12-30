@@ -16,7 +16,13 @@ import {
 import { type IntakeDecision, IntakeDecisionSchema } from '../intake-decision.ts';
 import { NotificationThread, subjectRef } from '../notifications/thread.ts';
 import { processAlive } from '../process-liveness.ts';
-import { type ContextRef, ContextRefSchema, type WorkItem, WorkItemSchema } from '../work-item.ts';
+import {
+  type ContextRef,
+  ContextRefSchema,
+  Reactions,
+  type WorkItem,
+  WorkItemSchema,
+} from '../work-item.ts';
 
 const WORKER_LEASE_MS = 60_000;
 const DAEMON_LEASE_MS = 30_000;
@@ -118,6 +124,7 @@ export type OutcomeDelivery = {
 };
 
 export type OutboxMessage = {
+  readonly reactions?: Reactions;
   readonly id: number;
   readonly messageId: string;
   readonly jobId: number;
@@ -413,6 +420,7 @@ type DetailedJobRow = JobRow & {
 };
 
 type OutboxRow = {
+  readonly reactions?: string | null;
   readonly id: number;
   readonly messageId: string;
   readonly jobId: number;
@@ -446,8 +454,12 @@ const decodeContext = (stored: string | null): ContextRef | undefined => {
 
 const decodeOutbox = (row: OutboxRow): OutboxMessage => {
   const context = decodeContext(row.context);
+  const reactions = row.reactions
+    ? Schema.decodeUnknownSync(Schema.parseJson(Reactions))(row.reactions)
+    : undefined;
   return {
     id: row.id,
+    ...(reactions ? { reactions } : {}),
     messageId: row.messageId,
     jobId: row.jobId,
     attempt: row.attempt,
@@ -765,7 +777,7 @@ const migrate = (database: Database) => {
         scope TEXT PRIMARY KEY,
         last_modified TEXT NOT NULL
       );
-      -- How long a subject stays open to replies from untrusted participants.
+      -- How long a subject stays open to replies from trusted participants.
       -- Armed when a trusted sender's interaction produces a job; expired rows
       -- are swept by maintenance.
       CREATE TABLE IF NOT EXISTS thread_liveness (
@@ -1601,7 +1613,10 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
           .transaction(() => {
             const row = database
               .query(
-                `SELECT ${OUTBOX_COLUMNS} FROM outbox
+                `SELECT ${OUTBOX_COLUMNS},
+                   (SELECT CASE WHEN json_valid(payload) THEN json_extract(payload,'$.reactions') END
+                    FROM jobs WHERE jobs.id = outbox.job_id) AS reactions
+                 FROM outbox
                  WHERE status = 'pending' AND available_at <= ?
                  ORDER BY available_at, id LIMIT 1`,
               )
@@ -2305,9 +2320,11 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
                      hold_expires_at = NULL,
                      ready_at = ?, available_at = ?, last_error = NULL, updated_at = ?,
                      payload = json_set(payload, '$.answerUrl', ?)
-                 WHERE id = ? AND status = 'pending' AND question_id = ? AND json_valid(payload)`,
+                 WHERE id = ? AND status = 'pending' AND question_id = ? AND json_valid(payload)
+                   AND (hold_expires_at IS NULL OR hold_expires_at >= ?)`,
               )
-              .run(now, now, now, input.answerUrl, input.jobId, input.questionId).changes === 1,
+              .run(now, now, now, input.answerUrl, input.jobId, input.questionId, now).changes ===
+            1,
         );
       });
 
@@ -2640,7 +2657,7 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       });
 
     /**
-     * Arms one subject's live window: replies from untrusted participants may
+     * Arms one subject's live window: replies from trusted participants may
      * continue the work until it expires. Called when a trusted sender's
      * interaction produces a job; a later trusted trigger extends the window.
      */

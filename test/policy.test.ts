@@ -21,6 +21,7 @@ describe('repository automation policy', () => {
     // read and comment under approval execution, so joining one (#29) arms
     // nothing a human does not approve.
     expect(repository).toEqual({
+      routingFor: expect.any(Function),
       repository: 'edloidas/lictor',
       accepted: true,
       execution: 'approval',
@@ -355,4 +356,36 @@ describe('policy refusal', () => {
       ).toBe(code);
     }
   });
+});
+
+test('resolves routing per field without adding senders to trust', async () => {
+  const policy = await parse(`
+[defaults.routing]
+mention=false
+review=false
+[defaults.bySender.friend]
+assignment=false
+review=true
+[repositories.overrides."owner/repo".routing]
+review=false
+reply=false
+[repositories.overrides."owner/repo".bySender.friend]
+reply=true
+guidance="concise"
+`);
+  const repo = policy.forRepository('owner/repo');
+  expect(repo.trustedSenders).toEqual([]);
+  expect(repo.routingFor?.('Friend')).toEqual({
+    mention: false,
+    assignment: false,
+    review: false,
+    reply: true,
+    guidance: 'concise',
+  });
+  expect(repo.routingFor?.('other')).toEqual({ mention: false, review: false, reply: false });
+});
+test('refuses ambiguous reaction roles', async () => {
+  await expect(
+    parse('[defaults.routing]\nreactions={acknowledge="eyes",completed="eyes",failed="confused"}'),
+  ).rejects.toThrow();
 });
