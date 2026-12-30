@@ -30,14 +30,20 @@ const usage = Schema.Struct({
 });
 export function tokens(output: string) {
   let total = 0;
+  let received = false;
+  let open = false;
   for (const line of output.trim().split('\n')) {
     const event = JSON.parse(line);
+    if (event.type === 'turn.started') open = true;
+    if (event.type === 'turn.failed') throw new Error('Unaccounted turn');
     if (event.type === 'turn.completed') {
+      received = true;
+      open = false;
       const { input_tokens, output_tokens } = Schema.decodeUnknownSync(usage)(event).usage;
       total += input_tokens + output_tokens;
     }
   }
-  if (!Number.isSafeInteger(total) || total <= 0) throw new Error('Missing usage');
+  if (!received || open || !Number.isSafeInteger(total)) throw new Error('Missing usage');
   return total;
 }
 
@@ -48,10 +54,24 @@ export function reserve(db: Database, job: number, attempt: number, now: number,
       'SELECT * FROM task_tree WHERE job=?',
     )
     .get(job);
-  if (!tree && !limit) return true;
-  if (!limit || tree?.cancelled || (tree && tree.expires <= now) || (!tree && attempt !== 1))
+  if (!limit) {
+    if (!tree) return true;
+    if (tree.root !== job || tree.cancelled) return false;
+    // An unmetered retry must never reopen the tree under a later configuration.
+    db.run('UPDATE root_budget SET ceiling=0 WHERE root=?', [job]);
+    return true;
+  }
+  if (
+    tree?.cancelled ||
+    (tree && job !== tree.root && tree.expires <= now) ||
+    (!tree && attempt !== 1)
+  )
     return false;
   const root = tree?.root ?? job;
+  db.run(
+    'UPDATE token_usage SET tokens=0 WHERE job=? AND attempt<? AND launched=0 AND tokens IS NULL',
+    [job, attempt],
+  );
   if (!tree) db.run('INSERT INTO root_budget VALUES (?,?)', [root, limit]);
   const budget = db
     .query<{ ceiling: number }, [number]>('SELECT ceiling FROM root_budget WHERE root=?')
