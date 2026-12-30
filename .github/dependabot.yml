@@ -32,7 +32,11 @@ updates:
       prefix: chore
     labels:
       - improvement
-    # Mirrors `minimumReleaseAge` in bunfig.toml — without it Dependabot opens
-    # PRs for versions the lockfile is not allowed to resolve.
+    groups:
+      effect:
+        patterns:
+          - "effect"
+          - "@effect/*"
+    # Keep the same release age as bunfig.toml.
     cooldown:
       default-days: 3

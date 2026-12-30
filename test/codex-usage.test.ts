@@ -37,7 +37,7 @@ test.skipIf(!process.env.LICTOR_TEST_CODEX)(
       hostname: '127.0.0.1',
       port: 0,
       fetch: () =>
-        new Response(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join(''), {
+        new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
           headers: { 'Content-Type': 'text/event-stream' },
         }),
     });

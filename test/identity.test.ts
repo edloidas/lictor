@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
-import { HttpClient, HttpClientResponse } from '@effect/platform';
-import { Effect, Layer, Logger, Redacted, Ref, TestClock, TestContext } from 'effect';
+import { Effect, Layer, Logger, Redacted, Ref } from 'effect';
+import { HttpClient, HttpClientResponse } from 'effect/http';
+import { TestClock } from 'effect/testing';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { GitHubClient } from '../src/github/client.ts';
 import { GitHubCredential } from '../src/github/credential.ts';
@@ -9,7 +10,7 @@ import { GitHubIdentity } from '../src/github/identity.ts';
 const config = (expectedLogin: string, trustedSenders: readonly string[] = []) =>
   Layer.succeed(
     LictorConfig,
-    LictorConfig.make({
+    LictorConfig.of({
       githubToken: Redacted.make('pat-value'),
       expectedLogin,
       trustedSenders: [...trustedSenders],
@@ -72,14 +73,14 @@ const resolve = (options: {
         ),
       );
       const ConfigLive = config(options.expectedLogin, options.trustedSenders);
-      const IdentityLive = GitHubIdentity.DefaultWithoutDependencies.pipe(
+      const IdentityLive = GitHubIdentity.layer.pipe(
         Layer.provide(
           Layer.merge(
             ConfigLive,
-            GitHubClient.DefaultWithoutDependencies.pipe(
+            GitHubClient.layer.pipe(
               Layer.provide(
                 Layer.merge(
-                  GitHubCredential.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive)),
+                  GitHubCredential.layer.pipe(Layer.provide(ConfigLive)),
                   Layer.succeed(HttpClient.HttpClient, stub),
                 ),
               ),
@@ -95,8 +96,8 @@ const resolve = (options: {
       const identity = yield* service.verified;
       return { identity, calls: yield* Ref.get(calls), callsAtBuild: before.length };
     }).pipe(
-      Effect.provide(options.now === undefined ? Layer.empty : TestContext.TestContext),
-      Effect.provide(Logger.remove(Logger.defaultLogger)),
+      Effect.provide(options.now === undefined ? Layer.empty : TestClock.layer()),
+      Effect.provide(Logger.layer([])),
     ),
   );
 

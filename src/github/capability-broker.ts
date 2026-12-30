@@ -1,11 +1,11 @@
-import type { HttpClient, HttpClientResponse } from '@effect/platform';
-import { HttpClientRequest } from '@effect/platform';
-import { Clock, Data, Effect, Either, Exit, Option, Schema } from 'effect';
+import { Clock, Context, Data, Effect, Exit, Layer, Option, Result, Schema } from 'effect';
+import type { HttpClientResponse } from 'effect/http';
+import { HttpClientRequest } from 'effect/http';
 import { bounded } from '../bounded.ts';
 import { Policy } from '../policy.ts';
 import { followTool } from '../queue/autonomy.ts';
 import { type QueuedJob, WorkQueue } from '../queue/work-queue.ts';
-import { GitHubClient } from './client.ts';
+import { GitHubClient, type GitHubHttpClient } from './client.ts';
 import { CredentialHealth } from './credential-health.ts';
 import {
   type BrokerTool,
@@ -505,10 +505,10 @@ const THREAD_OWNER_QUERY =
  * ! it fails closed: GitHub would resolve a thread in any repository the
  * ! credential reaches.
  */
-const reviewThreadRepository = <E, R>(client: HttpClient.HttpClient.With<E, R>, thread: string) =>
+const reviewThreadRepository = <E, R>(client: GitHubHttpClient<E, R>, thread: string) =>
   Effect.gen(function* () {
     const response = yield* client.execute(
-      HttpClientRequest.bodyUnsafeJson(HttpClientRequest.post('/graphql'), {
+      HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post('/graphql'), {
         query: THREAD_OWNER_QUERY,
         variables: { id: thread },
       }),
@@ -543,7 +543,7 @@ const reviewVerdict = (
  * anyway, so it fails open rather than withhold work over a momentary failure.
  */
 const pullRequestAuthor = <E, R>(
-  client: HttpClient.HttpClient.With<E, R>,
+  client: GitHubHttpClient<E, R>,
   repository: string,
   pull: unknown,
 ) =>
@@ -691,7 +691,7 @@ const settlementOf = (
   exit: Exit.Exit<
     {
       readonly response: HttpClientResponse.HttpClientResponse;
-      readonly answer: Either.Either<unknown, unknown> | undefined;
+      readonly answer: Result.Result<unknown, unknown> | undefined;
     },
     unknown
   >,
@@ -699,7 +699,7 @@ const settlementOf = (
   if (Exit.isFailure(exit)) {
     return {
       state: 'unresolved',
-      error: Exit.isInterrupted(exit) ? 'interrupted' : 'no answer from GitHub',
+      error: Exit.hasInterrupts(exit) ? 'interrupted' : 'no answer from GitHub',
     } as const;
   }
   const { response, answer } = exit.value;
@@ -710,14 +710,14 @@ const settlementOf = (
     return { state: 'refused', error: `GitHub returned status ${response.status}` } as const;
   }
   // GraphQL says whether it applied only in the body it answered with.
-  if (isGraphqlMutation(tool) && (answer === undefined || Either.isLeft(answer))) {
+  if (isGraphqlMutation(tool) && (answer === undefined || Result.isFailure(answer))) {
     return { state: 'unresolved', error: 'GitHub answer could not be read' } as const;
   }
-  if (answer === undefined || Either.isLeft(answer)) return { state: 'landed' } as const;
-  if (isGraphqlMutation(tool) && graphqlRefusal(answer.right) !== undefined) {
+  if (answer === undefined || Result.isFailure(answer)) return { state: 'landed' } as const;
+  if (isGraphqlMutation(tool) && graphqlRefusal(answer.success) !== undefined) {
     return { state: 'refused', error: 'GitHub refused the GraphQL mutation' } as const;
   }
-  return { state: 'landed', receipt: receiptOf(answer.right) } as const;
+  return { state: 'landed', receipt: receiptOf(answer.success) } as const;
 };
 
 const postedMessage = Schema.decodeUnknownOption(
@@ -745,581 +745,569 @@ const boundedJson = (value: unknown): unknown => {
   return JSON.parse(encoded.toString('utf8')) as unknown;
 };
 
-export class CapabilityBroker extends Effect.Service<CapabilityBroker>()('CapabilityBroker', {
-  effect: Effect.gen(function* () {
-    const github = yield* GitHubClient;
-    const identity = yield* GitHubIdentity;
-    const health = yield* CredentialHealth;
-    // Resolved per call, not construction: building the broker costs no network;
-    // the first call pays for the probe.
-    const actor = identity.verified.pipe(
-      Effect.map(({ login }) => login),
-      Effect.mapError(
-        (cause) =>
-          new CapabilityError({
-            code: 'CAPABILITY_CREDENTIAL_REJECTED',
-            message: cause.message,
-            cause,
-          }),
-      ),
+const makeCapabilityBroker = Effect.gen(function* () {
+  const github = yield* GitHubClient;
+  const identity = yield* GitHubIdentity;
+  const health = yield* CredentialHealth;
+  // Resolved per call, not construction: building the broker costs no network;
+  // the first call pays for the probe.
+  const actor = identity.verified.pipe(
+    Effect.map(({ login }) => login),
+    Effect.mapError(
+      (cause) =>
+        new CapabilityError({
+          code: 'CAPABILITY_CREDENTIAL_REJECTED',
+          message: cause.message,
+          cause,
+        }),
+    ),
+  );
+  const policy = yield* Policy;
+  const queue = yield* WorkQueue;
+
+  const effectiveCapabilities = (job: QueuedJob): GrantCapabilities => {
+    const live = grantCapabilities(
+      policy.forRepository(job.work.repository.toLowerCase()).capabilities,
     );
-    const policy = yield* Policy;
-    const queue = yield* WorkQueue;
+    return job.grant === undefined ? live : intersectCapabilities(job.grant.capabilities, live);
+  };
 
-    const effectiveCapabilities = (job: QueuedJob): GrantCapabilities => {
-      const live = grantCapabilities(
-        policy.forRepository(job.work.repository.toLowerCase()).capabilities,
-      );
-      return job.grant === undefined ? live : intersectCapabilities(job.grant.capabilities, live);
-    };
-
-    /**
-     * GitHub's non-2xx answer, classified. Every request a call makes routes
-     * here, the ownership probe included: one that swallowed a failure would
-     * report a revoked credential or a closed bucket as its own absent answer.
-     */
-    const githubFailure = (
-      response: HttpClientResponse.HttpClientResponse,
-    ): Effect.Effect<never, CapabilityError> =>
-      Effect.gen(function* () {
-        // An installation token heals by re-minting; a revoked PAT never
-        // does. Collapsing a 401 into a generic failure spends every attempt,
-        // each one a full clone cycle.
-        if (response.status === 401) {
-          yield* health.suspend;
-          return yield* new CapabilityError({
-            code: 'CAPABILITY_CREDENTIAL_REJECTED',
-            message: 'GitHub rejected the daemon credential',
-            ...(quotaNote(response.headers) === undefined
-              ? {}
-              : { cause: quotaNote(response.headers) }),
-          });
-        }
-        // A 429 is definitive alone; 403 needs evidence — headers first,
-        // prose second (a secondary limit answers with neither rate header).
-        // Retrying either against a closed bucket is a retry storm.
-        const hinted =
-          response.status === 403 || response.status === 429
-            ? retryAfterMs(response.headers, yield* Clock.currentTimeMillis)
-            : undefined;
-        const secondary =
-          response.status === 403 &&
-          hinted === undefined &&
-          // No reset time still means exhausted; secondary limits say so only
-          // in prose.
-          (response.headers['x-ratelimit-remaining'] === '0' ||
-            isSecondaryRateLimit(yield* Effect.orElseSucceed(response.text, () => '')));
-        const wait =
-          response.status === 429 || secondary ? (hinted ?? DEFAULT_THROTTLE_WAIT_MS) : hinted;
-        if (wait !== undefined) {
-          return yield* new CapabilityError({
-            code: 'CAPABILITY_RATE_LIMITED',
-            message: `GitHub rate limit reached; retry in ${Math.ceil(wait / 1000)}s${
-              quotaNote(response.headers) === undefined ? '' : `, ${quotaNote(response.headers)}`
-            }`,
-            retryAfterMs: wait,
-          });
-        }
+  /**
+   * GitHub's non-2xx answer, classified. Every request a call makes routes
+   * here, the ownership probe included: one that swallowed a failure would
+   * report a revoked credential or a closed bucket as its own absent answer.
+   */
+  const githubFailure = (
+    response: HttpClientResponse.HttpClientResponse,
+  ): Effect.Effect<never, CapabilityError> =>
+    Effect.gen(function* () {
+      // An installation token heals by re-minting; a revoked PAT never
+      // does. Collapsing a 401 into a generic failure spends every attempt,
+      // each one a full clone cycle.
+      if (response.status === 401) {
+        yield* health.suspend;
         return yield* new CapabilityError({
-          code: 'CAPABILITY_GITHUB_FAILED',
-          message: `GitHub returned status ${response.status}`,
+          code: 'CAPABILITY_CREDENTIAL_REJECTED',
+          message: 'GitHub rejected the daemon credential',
           ...(quotaNote(response.headers) === undefined
             ? {}
             : { cause: quotaNote(response.headers) }),
         });
+      }
+      // A 429 is definitive alone; 403 needs evidence — headers first,
+      // prose second (a secondary limit answers with neither rate header).
+      // Retrying either against a closed bucket is a retry storm.
+      const hinted =
+        response.status === 403 || response.status === 429
+          ? retryAfterMs(response.headers, yield* Clock.currentTimeMillis)
+          : undefined;
+      const secondary =
+        response.status === 403 &&
+        hinted === undefined &&
+        // No reset time still means exhausted; secondary limits say so only
+        // in prose.
+        (response.headers['x-ratelimit-remaining'] === '0' ||
+          isSecondaryRateLimit(yield* Effect.orElseSucceed(response.text, () => '')));
+      const wait =
+        response.status === 429 || secondary ? (hinted ?? DEFAULT_THROTTLE_WAIT_MS) : hinted;
+      if (wait !== undefined) {
+        return yield* new CapabilityError({
+          code: 'CAPABILITY_RATE_LIMITED',
+          message: `GitHub rate limit reached; retry in ${Math.ceil(wait / 1000)}s${
+            quotaNote(response.headers) === undefined ? '' : `, ${quotaNote(response.headers)}`
+          }`,
+          retryAfterMs: wait,
+        });
+      }
+      return yield* new CapabilityError({
+        code: 'CAPABILITY_GITHUB_FAILED',
+        message: `GitHub returned status ${response.status}`,
+        ...(quotaNote(response.headers) === undefined
+          ? {}
+          : { cause: quotaNote(response.headers) }),
       });
+    });
 
-    const callTool = (request: {
-      readonly jobId: number;
-      readonly attemptNumber: number;
-      readonly workerId: string;
-      /** Ignored legacy field; persisted queue state is authoritative. */
-      readonly work?: unknown;
-      readonly name: BrokerTool;
-      readonly input: Readonly<Record<string, unknown>>;
-    }) =>
-      Effect.gen(function* () {
-        const auditInput = sanitized(request.input);
-        const job = yield* queue.job(request.jobId);
-        if (job === undefined || job.status !== 'running') {
+  const callTool = (request: {
+    readonly jobId: number;
+    readonly attemptNumber: number;
+    readonly workerId: string;
+    /** Ignored legacy field; persisted queue state is authoritative. */
+    readonly work?: unknown;
+    readonly name: BrokerTool;
+    readonly input: Readonly<Record<string, unknown>>;
+  }) =>
+    Effect.gen(function* () {
+      const auditInput = sanitized(request.input);
+      const job = yield* queue.job(request.jobId);
+      if (job === undefined || job.status !== 'running') {
+        return yield* new CapabilityError({
+          code: 'CAPABILITY_JOB_INACTIVE',
+          message: 'Capability calls require an active persisted job',
+        });
+      }
+      if (job.attempts !== request.attemptNumber || job.workerId !== request.workerId) {
+        return yield* new CapabilityError({
+          code: 'CAPABILITY_ATTEMPT_STALE',
+          message: 'Capability session belongs to a stale job attempt',
+        });
+      }
+      const now = yield* Clock.currentTimeMillis;
+      if (job.leaseExpiresAt === undefined || job.leaseExpiresAt <= now) {
+        return yield* new CapabilityError({
+          code: 'CAPABILITY_LEASE_EXPIRED',
+          message: 'Capability session lease has expired',
+        });
+      }
+      const auditIdentity = {
+        jobId: request.jobId,
+        repository: job.work.repository,
+        actor: yield* actor,
+        capability: request.name,
+        input: auditInput,
+      };
+      yield* queue.recordAudit({ ...auditIdentity, outcome: 'started' });
+      const invoke = Effect.gen(function* () {
+        yield* Effect.try({
+          try: () => boundedInput(request.input),
+          catch: (cause) => cause as CapabilityError,
+        });
+        const expectedRepository = job.work.repository.toLowerCase();
+        const requestedRepository = request.input.repository;
+        if (
+          requestedRepository !== undefined &&
+          String(requestedRepository).toLowerCase() !== expectedRepository
+        ) {
           return yield* new CapabilityError({
-            code: 'CAPABILITY_JOB_INACTIVE',
-            message: 'Capability calls require an active persisted job',
+            code: 'CAPABILITY_REPOSITORY_DENIED',
+            message: 'Tool request targets another repository',
           });
         }
-        if (job.attempts !== request.attemptNumber || job.workerId !== request.workerId) {
+        const effective = effectiveCapabilities(job);
+        const capability = toolCapabilities[request.name];
+        // A continuation's grant, minted from current policy, loses merge, force and verdicts.
+        const narrowed = job.work.continuation === true;
+        const forcePushDenied =
+          request.name === 'update_branch' &&
+          request.input.force === true &&
+          (!effective.forcePush || narrowed);
+        if (
+          !policy.forRepository(expectedRepository).accepted ||
+          !effective[capability] ||
+          (narrowed && capability === 'merge') ||
+          forcePushDenied
+        ) {
           return yield* new CapabilityError({
-            code: 'CAPABILITY_ATTEMPT_STALE',
-            message: 'Capability session belongs to a stale job attempt',
+            code: 'CAPABILITY_DENIED',
+            message: `${request.name} is denied by repository policy`,
           });
         }
-        const now = yield* Clock.currentTimeMillis;
-        if (job.leaseExpiresAt === undefined || job.leaseExpiresAt <= now) {
+        // ! Keyed on the target, not the job's subject: a post on any number
+        // ! with a parked question can draw a reply that resumes that job.
+        const prose =
+          publishesProse[request.name] &&
+          (request.name !== 'update_issue' ||
+            request.input.title !== undefined ||
+            request.input.body !== undefined);
+        if (
+          prose &&
+          typeof request.input.number === 'number' &&
+          (yield* queue.questionWaitingOn(expectedRepository, request.input.number))
+        ) {
           return yield* new CapabilityError({
-            code: 'CAPABILITY_LEASE_EXPIRED',
-            message: 'Capability session lease has expired',
+            code: 'CAPABILITY_DENIED',
+            message: `${request.name} is withheld while another request on this thread waits on an answer`,
           });
         }
-        const auditIdentity = {
-          jobId: request.jobId,
-          repository: job.work.repository,
-          actor: yield* actor,
-          capability: request.name,
-          input: auditInput,
-        };
-        yield* queue.recordAudit({ ...auditIdentity, outcome: 'started' });
-        const invoke = Effect.gen(function* () {
-          yield* Effect.try({
-            try: () => boundedInput(request.input),
-            catch: (cause) => cause as CapabilityError,
+        const client = yield* github.authenticated;
+        // A verdict is an argument, not a tool, so it is gated per call the
+        // way `update_branch`'s force is.
+        const verdict = reviewVerdict(request.name, request.input);
+        if (verdict !== undefined) {
+          if (narrowed) {
+            return yield* new CapabilityError({
+              code: 'CAPABILITY_DENIED',
+              message: `${verdict} is withheld from a turn that continues earlier work`,
+            });
+          }
+          const author = yield* pullRequestAuthor(client, expectedRepository, request.input.number);
+          if (author !== undefined && author === (yield* actor)) {
+            return yield* new CapabilityError({
+              code: 'CAPABILITY_DENIED',
+              message: `${verdict} is withheld on a pull request this account opened`,
+            });
+          }
+        }
+        if (isGraphqlMutation(request.name)) {
+          const thread = yield* Effect.try({
+            try: () => reviewThreadId(request.input),
+            catch: (cause) =>
+              cause instanceof CapabilityError
+                ? cause
+                : new CapabilityError({
+                    code: 'CAPABILITY_INPUT_INVALID',
+                    message: 'Capability input is invalid',
+                    cause,
+                  }),
           });
-          const expectedRepository = job.work.repository.toLowerCase();
-          const requestedRepository = request.input.repository;
-          if (
-            requestedRepository !== undefined &&
-            String(requestedRepository).toLowerCase() !== expectedRepository
-          ) {
+          const owned = yield* reviewThreadRepository(client, thread);
+          if ('failed' in owned) return yield* githubFailure(owned.failed);
+          if (owned.owner !== expectedRepository) {
             return yield* new CapabilityError({
               code: 'CAPABILITY_REPOSITORY_DENIED',
-              message: 'Tool request targets another repository',
+              message: 'Review thread belongs to another repository',
             });
           }
-          const effective = effectiveCapabilities(job);
-          const capability = toolCapabilities[request.name];
-          // A continuation's grant, minted from current policy, loses merge, force and verdicts.
-          const narrowed = job.work.continuation === true;
-          const forcePushDenied =
-            request.name === 'update_branch' &&
-            request.input.force === true &&
-            (!effective.forcePush || narrowed);
-          if (
-            !policy.forRepository(expectedRepository).accepted ||
-            !effective[capability] ||
-            (narrowed && capability === 'merge') ||
-            forcePushDenied
-          ) {
-            return yield* new CapabilityError({
-              code: 'CAPABILITY_DENIED',
-              message: `${request.name} is denied by repository policy`,
-            });
-          }
-          // ! Keyed on the target, not the job's subject: a post on any number
-          // ! with a parked question can draw a reply that resumes that job.
-          const prose =
-            publishesProse[request.name] &&
-            (request.name !== 'update_issue' ||
-              request.input.title !== undefined ||
-              request.input.body !== undefined);
-          if (
-            prose &&
-            typeof request.input.number === 'number' &&
-            (yield* queue.questionWaitingOn(expectedRepository, request.input.number))
-          ) {
-            return yield* new CapabilityError({
-              code: 'CAPABILITY_DENIED',
-              message: `${request.name} is withheld while another request on this thread waits on an answer`,
-            });
-          }
-          const client = yield* github.authenticated;
-          // A verdict is an argument, not a tool, so it is gated per call the
-          // way `update_branch`'s force is.
-          const verdict = reviewVerdict(request.name, request.input);
-          if (verdict !== undefined) {
-            if (narrowed) {
-              return yield* new CapabilityError({
-                code: 'CAPABILITY_DENIED',
-                message: `${verdict} is withheld from a turn that continues earlier work`,
-              });
-            }
-            const author = yield* pullRequestAuthor(
-              client,
-              expectedRepository,
-              request.input.number,
-            );
-            if (author !== undefined && author === (yield* actor)) {
-              return yield* new CapabilityError({
-                code: 'CAPABILITY_DENIED',
-                message: `${verdict} is withheld on a pull request this account opened`,
-              });
-            }
-          }
-          if (isGraphqlMutation(request.name)) {
-            const thread = yield* Effect.try({
-              try: () => reviewThreadId(request.input),
-              catch: (cause) =>
-                cause instanceof CapabilityError
-                  ? cause
-                  : new CapabilityError({
-                      code: 'CAPABILITY_INPUT_INVALID',
-                      message: 'Capability input is invalid',
-                      cause,
-                    }),
-            });
-            const owned = yield* reviewThreadRepository(client, thread);
-            if ('failed' in owned) return yield* githubFailure(owned.failed);
-            if (owned.owner !== expectedRepository) {
-              return yield* new CapabilityError({
-                code: 'CAPABILITY_REPOSITORY_DENIED',
-                message: 'Review thread belongs to another repository',
-              });
-            }
-          }
-          const target = yield* Effect.try({
-            try: () => route(expectedRepository, request.name, request.input),
-            catch: (cause) =>
-              cause instanceof CapabilityError
-                ? cause
-                : new CapabilityError({
-                    code: 'CAPABILITY_INPUT_INVALID',
-                    message: 'Capability input is invalid',
-                    cause,
-                  }),
-          });
-          let baseRequest = HttpClientRequest.get(target.path);
-          if (target.method === 'POST') baseRequest = HttpClientRequest.post(target.path);
-          if (target.method === 'PATCH') baseRequest = HttpClientRequest.patch(target.path);
-          if (target.method === 'PUT') baseRequest = HttpClientRequest.put(target.path);
-          if (target.method === 'DELETE') baseRequest = HttpClientRequest.del(target.path);
-          const body = yield* Effect.try({
-            try: () =>
-              graphqlBody(expectedRepository, request.name, request.input) ??
-              pinCommitIdentity(request.name, request.input),
-            catch: (cause) =>
-              cause instanceof CapabilityError
-                ? cause
-                : new CapabilityError({
-                    code: 'CAPABILITY_INPUT_INVALID',
-                    message: 'Capability input is invalid',
-                    cause,
-                  }),
-          });
-          const httpRequest =
-            target.method === 'GET' || target.method === 'DELETE'
-              ? baseRequest
-              : HttpClientRequest.bodyUnsafeJson(baseRequest, body);
-          const operationClass = operationClasses[request.name];
-          const operationId =
-            operationClass === 'read'
-              ? undefined
-              : yield* queue.recordIntent({
-                  jobId: request.jobId,
-                  attemptNumber: job.attempts,
-                  tool: request.name,
-                  operationClass,
-                  input: auditInput,
-                });
-          const { response, answer } = yield* Effect.gen(function* () {
-            const response = yield* client.execute(httpRequest);
-            // A delete answers with the record it removed, but 204 is legal on
-            // any of these and `response.json` has nothing to parse.
-            const answer =
-              response.status >= 200 && response.status < 300 && response.status !== 204
-                ? yield* Effect.either(response.json)
-                : undefined;
-            return { response, answer };
-          }).pipe(
-            Effect.onExit((exit) =>
-              operationId === undefined
-                ? Effect.void
-                : queue
-                    .settleOperation(operationId, settlementOf(request.name, exit))
-                    .pipe(
-                      Effect.catchAll((cause) =>
-                        Effect.logError('Could not settle a capability operation').pipe(
-                          Effect.annotateLogs({ job: request.jobId, error: cause.message }),
-                        ),
-                      ),
-                    ),
-            ),
-          );
-          if (response.status < 200 || response.status >= 300) {
-            return yield* githubFailure(response);
-          }
-          if (answer === undefined) return {};
-          if (Either.isLeft(answer)) return yield* Effect.fail(answer.left);
-          if (
-            request.name === 'create_comment' ||
-            request.name === 'reply_review_comment' ||
-            request.name === 'create_review' ||
-            request.name === 'submit_review'
-          ) {
-            const posted = postedMessage(answer.right);
-            if (Option.isSome(posted)) {
-              const p = posted.value,
-                number = Number(request.input.number);
-              const revision = p.submitted_at ?? p.updated_at ?? p.created_at;
-              let ref: import('../work-item.ts').ContextRef = {
-                kind: 'review',
-                id: p.id,
-                number,
-              };
-
-              if (request.name === 'create_comment') ref = { kind: 'issue_comment', id: p.id };
-              if (request.name === 'reply_review_comment')
-                ref = { kind: 'review_comment', id: p.id };
-              if (revision && (ref.kind !== 'review' || p.submitted_at))
-                yield* queue
-                  .rememberMessages(
-                    expectedRepository,
-                    number,
-                    [
-                      {
-                        source: ref,
-                        url: p.html_url,
-                        poster: auditIdentity.actor,
-                        revision,
-                        text: p.body,
-                        clipped: false,
-                        observedAt: yield* Clock.currentTimeMillis,
-                      },
-                    ],
-                    request.jobId,
-                  )
-                  .pipe(
-                    Effect.catchAll(() => Effect.logWarning('Could not retain posted message')),
-                  );
-            }
-          }
-          const payload = boundedJson(answer.right);
-          if (isGraphqlMutation(request.name)) {
-            const refusal = graphqlRefusal(payload);
-            if (refusal !== undefined) {
-              return yield* new CapabilityError({
-                code: 'CAPABILITY_GITHUB_FAILED',
-                message: 'GitHub refused the GraphQL mutation',
-                cause: refusal,
-              });
-            }
-          }
-          return payload;
-        }).pipe(
-          Effect.mapError((cause) =>
+        }
+        const target = yield* Effect.try({
+          try: () => route(expectedRepository, request.name, request.input),
+          catch: (cause) =>
             cause instanceof CapabilityError
               ? cause
               : new CapabilityError({
-                  code: 'CAPABILITY_FAILED',
-                  message: 'Capability call failed',
+                  code: 'CAPABILITY_INPUT_INVALID',
+                  message: 'Capability input is invalid',
                   cause,
                 }),
-          ),
-        );
-
-        return yield* Effect.matchEffect(invoke, {
-          onFailure: (error) =>
-            queue
-              .recordAudit({
-                ...auditIdentity,
-                outcome: error.code,
-              })
-              .pipe(Effect.zipRight(Effect.fail(error))),
-          onSuccess: (result) =>
-            // A branch she created outlives the session — durable state the next
-            // interaction continues from, never failed after a successful call.
-            (request.name === 'create_branch' &&
-            typeof request.input.ref === 'string' &&
-            request.input.ref.startsWith('refs/heads/')
-              ? queue
-                  .recordSubjectBranch({
-                    repository: job.work.repository,
-                    subjectKind: job.work.subject.kind,
-                    subjectNumber: job.work.subject.number,
-                    branch: request.input.ref.slice('refs/heads/'.length),
-                  })
+        });
+        let baseRequest = HttpClientRequest.get(target.path);
+        if (target.method === 'POST') baseRequest = HttpClientRequest.post(target.path);
+        if (target.method === 'PATCH') baseRequest = HttpClientRequest.patch(target.path);
+        if (target.method === 'PUT') baseRequest = HttpClientRequest.put(target.path);
+        if (target.method === 'DELETE') baseRequest = HttpClientRequest.delete(target.path);
+        const body = yield* Effect.try({
+          try: () =>
+            graphqlBody(expectedRepository, request.name, request.input) ??
+            pinCommitIdentity(request.name, request.input),
+          catch: (cause) =>
+            cause instanceof CapabilityError
+              ? cause
+              : new CapabilityError({
+                  code: 'CAPABILITY_INPUT_INVALID',
+                  message: 'Capability input is invalid',
+                  cause,
+                }),
+        });
+        const httpRequest =
+          target.method === 'GET' || target.method === 'DELETE'
+            ? baseRequest
+            : HttpClientRequest.bodyJsonUnsafe(baseRequest, body);
+        const operationClass = operationClasses[request.name];
+        const operationId =
+          operationClass === 'read'
+            ? undefined
+            : yield* queue.recordIntent({
+                jobId: request.jobId,
+                attemptNumber: job.attempts,
+                tool: request.name,
+                operationClass,
+                input: auditInput,
+              });
+        const { response, answer } = yield* Effect.gen(function* () {
+          const response = yield* client.execute(httpRequest);
+          // A delete answers with the record it removed, but 204 is legal on
+          // any of these and `response.json` has nothing to parse.
+          const answer =
+            response.status >= 200 && response.status < 300 && response.status !== 204
+              ? yield* Effect.result(response.json)
+              : undefined;
+          return { response, answer };
+        }).pipe(
+          Effect.onExit((exit) =>
+            operationId === undefined
+              ? Effect.void
+              : queue
+                  .settleOperation(operationId, settlementOf(request.name, exit))
                   .pipe(
-                    Effect.catchAll((cause) =>
-                      Effect.logError('Could not record created branch').pipe(
+                    Effect.catch((cause) =>
+                      Effect.logError('Could not settle a capability operation').pipe(
                         Effect.annotateLogs({ job: request.jobId, error: cause.message }),
                       ),
                     ),
-                  )
-              : Effect.void
-            ).pipe(
-              Effect.zipRight(
-                queue
-                  .recordAudit({ ...auditIdentity, outcome: 'ok' })
-                  .pipe(
-                    Effect.catchAll((cause) =>
-                      Effect.logError('Could not finalize capability audit', cause),
+                  ),
+          ),
+        );
+        if (response.status < 200 || response.status >= 300) {
+          return yield* githubFailure(response);
+        }
+        if (answer === undefined) return {};
+        if (Result.isFailure(answer)) return yield* Effect.fail(answer.failure);
+        if (
+          request.name === 'create_comment' ||
+          request.name === 'reply_review_comment' ||
+          request.name === 'create_review' ||
+          request.name === 'submit_review'
+        ) {
+          const posted = postedMessage(answer.success);
+          if (Option.isSome(posted)) {
+            const p = posted.value,
+              number = Number(request.input.number);
+            const revision = p.submitted_at ?? p.updated_at ?? p.created_at;
+            let ref: import('../work-item.ts').ContextRef = {
+              kind: 'review',
+              id: p.id,
+              number,
+            };
+
+            if (request.name === 'create_comment') ref = { kind: 'issue_comment', id: p.id };
+            if (request.name === 'reply_review_comment') ref = { kind: 'review_comment', id: p.id };
+            if (revision && (ref.kind !== 'review' || p.submitted_at))
+              yield* queue
+                .rememberMessages(
+                  expectedRepository,
+                  number,
+                  [
+                    {
+                      source: ref,
+                      url: p.html_url,
+                      poster: auditIdentity.actor,
+                      revision,
+                      text: p.body,
+                      clipped: false,
+                      observedAt: yield* Clock.currentTimeMillis,
+                    },
+                  ],
+                  request.jobId,
+                )
+                .pipe(Effect.catch(() => Effect.logWarning('Could not retain posted message')));
+          }
+        }
+        const payload = boundedJson(answer.success);
+        if (isGraphqlMutation(request.name)) {
+          const refusal = graphqlRefusal(payload);
+          if (refusal !== undefined) {
+            return yield* new CapabilityError({
+              code: 'CAPABILITY_GITHUB_FAILED',
+              message: 'GitHub refused the GraphQL mutation',
+              cause: refusal,
+            });
+          }
+        }
+        return payload;
+      }).pipe(
+        Effect.mapError((cause) =>
+          cause instanceof CapabilityError
+            ? cause
+            : new CapabilityError({
+                code: 'CAPABILITY_FAILED',
+                message: 'Capability call failed',
+                cause,
+              }),
+        ),
+      );
+
+      return yield* Effect.matchEffect(invoke, {
+        onFailure: (error) =>
+          queue
+            .recordAudit({
+              ...auditIdentity,
+              outcome: error.code,
+            })
+            .pipe(Effect.andThen(Effect.fail(error))),
+        onSuccess: (result) =>
+          // A branch she created outlives the session — durable state the next
+          // interaction continues from, never failed after a successful call.
+          (request.name === 'create_branch' &&
+          typeof request.input.ref === 'string' &&
+          request.input.ref.startsWith('refs/heads/')
+            ? queue
+                .recordSubjectBranch({
+                  repository: job.work.repository,
+                  subjectKind: job.work.subject.kind,
+                  subjectNumber: job.work.subject.number,
+                  branch: request.input.ref.slice('refs/heads/'.length),
+                })
+                .pipe(
+                  Effect.catch((cause) =>
+                    Effect.logError('Could not record created branch').pipe(
+                      Effect.annotateLogs({ job: request.jobId, error: cause.message }),
                     ),
                   ),
-              ),
-              Effect.as(result),
+                )
+            : Effect.void
+          ).pipe(
+            Effect.andThen(
+              queue
+                .recordAudit({ ...auditIdentity, outcome: 'ok' })
+                .pipe(
+                  Effect.catch((cause) =>
+                    Effect.logError('Could not finalize capability audit', cause),
+                  ),
+                ),
             ),
-        });
+            Effect.as(result),
+          ),
       });
-
-    const listTools = (Object.keys(toolCapabilities) as BrokerTool[]).map((name) => {
-      const { description, properties, required } = toolSchemas[name];
-      return {
-        name,
-        description,
-        // ! The executor runs `approval_policy: never`, where Codex refuses an
-        // ! unannotated tool outright: without these it is unreachable, and the
-        // ! agent reports a summary having done nothing. The hints describe this
-        // ! surface, not GitHub's — one repository, an enumerated operation set,
-        // ! re-gated per call against the job's policy and lease.
-        annotations: {
-          readOnlyHint: toolCapabilities[name] === 'read',
-          destructiveHint: false,
-          openWorldHint: false,
-        },
-        inputSchema: {
-          type: 'object',
-          properties: { repository: repositoryProperty, ...properties },
-          ...(required === undefined ? {} : { required }),
-          additionalProperties: true,
-        },
-      };
     });
 
-    // Discovery is scoped to the job's own authority: offering a tool that could
-    // only ever fail invites attempts whose denial is the feature. Same function
-    // the prompt enumerates from, so the two cannot advertise different sets.
-    const visibleTools = (job: QueuedJob) => {
-      const granted = grantedTools(effectiveCapabilities(job), job.work.continuation === true);
-      return listTools.filter((tool) => granted.includes(tool.name));
-    };
-
-    const handleMcp = (
-      jobId: number,
-      attemptOrRequest: number | unknown,
-      workerOrRequest?: string | unknown,
-      sessionRequest?: {
-        readonly jsonrpc: '2.0';
-        readonly id: string | number;
-        readonly method: string;
-        readonly params?: Readonly<Record<string, unknown>>;
+  const listTools = (Object.keys(toolCapabilities) as BrokerTool[]).map((name) => {
+    const { description, properties, required } = toolSchemas[name];
+    return {
+      name,
+      description,
+      // ! The executor runs `approval_policy: never`, where Codex refuses an
+      // ! unannotated tool outright: without these it is unreachable, and the
+      // ! agent reports a summary having done nothing. The hints describe this
+      // ! surface, not GitHub's — one repository, an enumerated operation set,
+      // ! re-gated per call against the job's policy and lease.
+      annotations: {
+        readOnlyHint: toolCapabilities[name] === 'read',
+        destructiveHint: false,
+        openWorldHint: false,
       },
-    ) => {
-      const request = (sessionRequest ?? workerOrRequest ?? attemptOrRequest) as {
-        readonly jsonrpc: '2.0';
-        readonly id: string | number;
-        readonly method: string;
-        readonly params?: Readonly<Record<string, unknown>>;
-      };
-      if (request.method === 'initialize') {
-        return Effect.succeed({
+      inputSchema: {
+        type: 'object',
+        properties: { repository: repositoryProperty, ...properties },
+        ...(required === undefined ? {} : { required }),
+        additionalProperties: true,
+      },
+    };
+  });
+
+  // Discovery is scoped to the job's own authority: offering a tool that could
+  // only ever fail invites attempts whose denial is the feature. Same function
+  // the prompt enumerates from, so the two cannot advertise different sets.
+  const visibleTools = (job: QueuedJob) => {
+    const granted = grantedTools(effectiveCapabilities(job), job.work.continuation === true);
+    return listTools.filter((tool) => granted.includes(tool.name));
+  };
+
+  const handleMcp = (
+    jobId: number,
+    attemptOrRequest: number | unknown,
+    workerOrRequest?: string | unknown,
+    sessionRequest?: {
+      readonly jsonrpc: '2.0';
+      readonly id: string | number;
+      readonly method: string;
+      readonly params?: Readonly<Record<string, unknown>>;
+    },
+  ) => {
+    const request = (sessionRequest ?? workerOrRequest ?? attemptOrRequest) as {
+      readonly jsonrpc: '2.0';
+      readonly id: string | number;
+      readonly method: string;
+      readonly params?: Readonly<Record<string, unknown>>;
+    };
+    if (request.method === 'initialize') {
+      return Effect.succeed({
+        jsonrpc: '2.0' as const,
+        id: request.id,
+        result: {
+          protocolVersion: '2025-03-26',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'lictor', version: '1.0.0' },
+        },
+      });
+    }
+    if (request.method === 'tools/list') {
+      return Effect.flatMap(queue.job(jobId), (job) =>
+        Effect.succeed({
           jsonrpc: '2.0' as const,
           id: request.id,
           result: {
-            protocolVersion: '2025-03-26',
-            capabilities: { tools: {} },
-            serverInfo: { name: 'lictor', version: '1.0.0' },
+            tools:
+              job === undefined || job.status !== 'running'
+                ? []
+                : [...visibleTools(job), ...(queue.autonomy && job.grant ? [followTool] : [])],
           },
-        });
-      }
-      if (request.method === 'tools/list') {
-        return Effect.flatMap(queue.job(jobId), (job) =>
-          Effect.succeed({
-            jsonrpc: '2.0' as const,
-            id: request.id,
-            result: {
-              tools:
-                job === undefined || job.status !== 'running'
-                  ? []
-                  : [...visibleTools(job), ...(queue.autonomy && job.grant ? [followTool] : [])],
-            },
-          }),
-        );
-      }
-      if (request.method !== 'tools/call') {
-        return Effect.succeed({
-          jsonrpc: '2.0' as const,
-          id: request.id,
-          error: { code: -32601, message: 'Method not found' },
-        });
-      }
-      const name = request.params?.name;
-      if (name === 'follow_up' && queue.autonomy) {
-        return Effect.gen(function* () {
-          const job = yield* queue.job(jobId);
-          const denied = {
-            jsonrpc: '2.0' as const,
-            id: request.id,
-            error: { code: -32000, message: 'FOLLOW_UP_DENIED' },
-          };
-          if (!job?.grant) return denied;
-          const repo = policy.forRepository(job.work.repository.toLowerCase());
-          if (
-            !repo.accepted ||
-            repo.execution !== 'automatic' ||
-            !repo.trustedSenders.includes(job.work.sender.toLowerCase())
-          )
-            return denied;
-          const grant = intersectGrant(
-            job.grant,
-            mintGrant(repo, job.work, yield* Clock.currentTimeMillis),
-          );
-          return yield* Effect.match(
-            queue.followUp(
-              jobId,
-              Number(attemptOrRequest),
-              String(workerOrRequest),
-              grant,
-              request.params?.arguments,
-            ),
-            {
-              onFailure: () => denied,
-              onSuccess: (id) => ({
-                jsonrpc: '2.0' as const,
-                id: request.id,
-                result: { content: [{ type: 'text', text: JSON.stringify({ id }) }] },
-              }),
-            },
-          );
-        });
-      }
-      if (typeof name !== 'string' || !(name in toolCapabilities)) {
-        return Effect.succeed({
-          jsonrpc: '2.0' as const,
-          id: request.id,
-          error: { code: -32602, message: 'Unknown tool' },
-        });
-      }
-      const args = request.params?.arguments;
-      const input =
-        typeof args === 'object' && args !== null
-          ? (args as Readonly<Record<string, unknown>>)
-          : {};
-      return Effect.match(
-        callTool({
-          jobId,
-          attemptNumber: Number(attemptOrRequest),
-          workerId: String(workerOrRequest),
-          name: name as BrokerTool,
-          input,
         }),
-        {
-          // The code is the whole contract — what the agent branches on. `data`
-          // carries only what the code cannot: a closed bucket without a wait
-          // leaves the agent guessing, and its guess is a retry storm.
-          onFailure: (error) => ({
-            jsonrpc: '2.0' as const,
-            id: request.id,
-            error: {
-              code: -32000,
-              message: error instanceof CapabilityError ? error.code : 'CAPABILITY_AUDIT_FAILED',
-              ...(error instanceof CapabilityError && error.retryAfterMs !== undefined
-                ? { data: { detail: error.message, retryAfterMs: error.retryAfterMs } }
-                : {}),
-            },
-          }),
-          onSuccess: (result) => ({
-            jsonrpc: '2.0' as const,
-            id: request.id,
-            result: { content: [{ type: 'text', text: JSON.stringify(result) }] },
-          }),
-        },
       );
-    };
+    }
+    if (request.method !== 'tools/call') {
+      return Effect.succeed({
+        jsonrpc: '2.0' as const,
+        id: request.id,
+        error: { code: -32601, message: 'Method not found' },
+      });
+    }
+    const name = request.params?.name;
+    if (name === 'follow_up' && queue.autonomy) {
+      return Effect.gen(function* () {
+        const job = yield* queue.job(jobId);
+        const denied = {
+          jsonrpc: '2.0' as const,
+          id: request.id,
+          error: { code: -32000, message: 'FOLLOW_UP_DENIED' },
+        };
+        if (!job?.grant) return denied;
+        const repo = policy.forRepository(job.work.repository.toLowerCase());
+        if (
+          !repo.accepted ||
+          repo.execution !== 'automatic' ||
+          !repo.trustedSenders.includes(job.work.sender.toLowerCase())
+        )
+          return denied;
+        const grant = intersectGrant(
+          job.grant,
+          mintGrant(repo, job.work, yield* Clock.currentTimeMillis),
+        );
+        return yield* Effect.match(
+          queue.followUp(
+            jobId,
+            Number(attemptOrRequest),
+            String(workerOrRequest),
+            grant,
+            request.params?.arguments,
+          ),
+          {
+            onFailure: () => denied,
+            onSuccess: (id) => ({
+              jsonrpc: '2.0' as const,
+              id: request.id,
+              result: { content: [{ type: 'text', text: JSON.stringify({ id }) }] },
+            }),
+          },
+        );
+      });
+    }
+    if (typeof name !== 'string' || !(name in toolCapabilities)) {
+      return Effect.succeed({
+        jsonrpc: '2.0' as const,
+        id: request.id,
+        error: { code: -32602, message: 'Unknown tool' },
+      });
+    }
+    const args = request.params?.arguments;
+    const input =
+      typeof args === 'object' && args !== null ? (args as Readonly<Record<string, unknown>>) : {};
+    return Effect.match(
+      callTool({
+        jobId,
+        attemptNumber: Number(attemptOrRequest),
+        workerId: String(workerOrRequest),
+        name: name as BrokerTool,
+        input,
+      }),
+      {
+        // The code is the whole contract — what the agent branches on. `data`
+        // carries only what the code cannot: a closed bucket without a wait
+        // leaves the agent guessing, and its guess is a retry storm.
+        onFailure: (error) => ({
+          jsonrpc: '2.0' as const,
+          id: request.id,
+          error: {
+            code: -32000,
+            message: error instanceof CapabilityError ? error.code : 'CAPABILITY_AUDIT_FAILED',
+            ...(error instanceof CapabilityError && error.retryAfterMs !== undefined
+              ? { data: { detail: error.message, retryAfterMs: error.retryAfterMs } }
+              : {}),
+          },
+        }),
+        onSuccess: (result) => ({
+          jsonrpc: '2.0' as const,
+          id: request.id,
+          result: { content: [{ type: 'text', text: JSON.stringify(result) }] },
+        }),
+      },
+    );
+  };
 
-    return { callTool, handleMcp, listTools };
-  }),
-  dependencies: [
-    GitHubClient.Default,
-    GitHubIdentity.Default,
-    Policy.Default,
-    WorkQueue.Default,
-    CredentialHealth.Default,
-  ],
-}) {}
+  return { callTool, handleMcp, listTools };
+});
+export class CapabilityBroker extends Context.Service<
+  CapabilityBroker,
+  Effect.Success<typeof makeCapabilityBroker>
+>()('CapabilityBroker') {
+  static readonly layer = Layer.effect(CapabilityBroker, makeCapabilityBroker);
+}

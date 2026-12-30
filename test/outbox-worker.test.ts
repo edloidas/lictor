@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
-import { HttpClient, HttpClientResponse } from '@effect/platform';
-import { Clock, Effect, Layer, Logger, Redacted, Runtime, TestClock, TestContext } from 'effect';
+import { Clock, Effect, Layer, Logger, Redacted } from 'effect';
+import { HttpClient, HttpClientResponse } from 'effect/http';
+import { TestClock } from 'effect/testing';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { GitHubClient } from '../src/github/client.ts';
 import { GitHubCredential } from '../src/github/credential.ts';
@@ -11,7 +12,7 @@ import { Policy, parsePolicy } from '../src/policy.ts';
 import { type OutcomeDelivery, WorkQueue } from '../src/queue/work-queue.ts';
 import type { WorkItem } from '../src/work-item.ts';
 
-const config = LictorConfig.make({
+const config = LictorConfig.of({
   githubToken: Redacted.make('pat-value'),
   expectedLogin: 'adiutriel',
   trustedSenders: ['edloidas'],
@@ -138,11 +139,11 @@ const deliverOnce = (options: {
   });
 
   const ConfigLive = Layer.succeed(LictorConfig, config);
-  const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
-  const HealthLive = CredentialHealth.Default;
+  const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
+  const HealthLive = CredentialHealth.layer;
   const IdentityLive = Layer.succeed(
     GitHubIdentity,
-    GitHubIdentity.make({
+    GitHubIdentity.of({
       verified: Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }),
     }),
   );
@@ -150,9 +151,9 @@ const deliverOnce = (options: {
     Policy,
     parsePolicy(options.policy ?? ACCEPTED_POLICY, ['edloidas']).pipe(
       Effect.map((parsed) => {
-        const made = Policy.make(parsed);
+        const made = Policy.of(parsed);
         return options.supersedeBeforeSend === true
-          ? Policy.make({
+          ? Policy.of({
               ...parsed,
               forRepository: (repository: string) => {
                 supersede();
@@ -163,15 +164,15 @@ const deliverOnce = (options: {
       }),
     ),
   );
-  const ClientLive = GitHubClient.DefaultWithoutDependencies.pipe(
+  const ClientLive = GitHubClient.layer.pipe(
     Layer.provide(
       Layer.merge(
         Layer.succeed(HttpClient.HttpClient, stub),
-        GitHubCredential.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive)),
+        GitHubCredential.layer.pipe(Layer.provide(ConfigLive)),
       ),
     ),
   );
-  const WorkerLive = OutboxWorker.DefaultWithoutDependencies.pipe(
+  const WorkerLive = OutboxWorker.layer.pipe(
     Layer.provide(
       Layer.mergeAll(ConfigLive, QueueLive, ClientLive, PolicyLive, HealthLive, IdentityLive),
     ),
@@ -201,9 +202,9 @@ const deliverOnce = (options: {
             yield* queue.recoverStaleOutbox(Number.MAX_SAFE_INTEGER);
           }
         }
-        const runtime = yield* Effect.runtime<never>();
+        const runtime = yield* Effect.context<never>();
         supersede = () => {
-          Runtime.runSync(runtime)(Effect.ignore(queue.retry(1)));
+          Effect.runSyncWith(runtime)(Effect.ignore(queue.retry(1)));
         };
         const worker = yield* OutboxWorker;
         const startedAt = yield* Clock.currentTimeMillis;
@@ -221,7 +222,7 @@ const deliverOnce = (options: {
         };
       }).pipe(
         Effect.provide(Layer.mergeAll(WorkerLive, QueueLive, HealthLive)),
-        Effect.provide(Logger.remove(Logger.defaultLogger)),
+        Effect.provide(Logger.layer([])),
       ),
     ),
   );
@@ -502,7 +503,7 @@ describe('OutboxWorker', () => {
 
   it('leaves a message alone until its backoff has elapsed', async () => {
     const ConfigLive = Layer.succeed(LictorConfig, config);
-    const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
+    const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
     const result = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -517,7 +518,7 @@ describe('OutboxWorker', () => {
           yield* TestClock.adjust('61 seconds');
           const late = yield* queue.claimOutbox;
           return { early, late };
-        }).pipe(Effect.provide(QueueLive), Effect.provide(TestContext.TestContext)),
+        }).pipe(Effect.provide(QueueLive), Effect.provide(TestClock.layer())),
       ),
     );
 

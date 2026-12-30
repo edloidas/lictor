@@ -1,4 +1,4 @@
-import { Cause, Option } from 'effect';
+import { Cause, Option, Result } from 'effect';
 
 /**
  * One safe line describing why something failed.
@@ -9,11 +9,11 @@ import { Cause, Option } from 'effect';
  * own `message` is authored text everywhere, so it stays.
  */
 export const describeCause = (cause: Cause.Cause<unknown>): string => {
-  const failure = Cause.failureOption(cause);
+  const failure = Cause.findErrorOption(cause);
   if (Option.isSome(failure)) return describe(failure.value, 'UnknownFailure');
-  const defect = Cause.dieOption(cause);
+  const defect = Result.getSuccess(Cause.findDefect(cause));
   if (Option.isSome(defect)) return `Defect: ${describe(defect.value, 'unknown')}`;
-  return Cause.isInterrupted(cause) ? 'Interrupted' : 'Empty';
+  return Cause.hasInterrupts(cause) ? 'Interrupted' : 'Empty';
 };
 
 /**
@@ -22,7 +22,7 @@ export const describeCause = (cause: Cause.Cause<unknown>): string => {
  * and this is what names the statement that failed.
  */
 export const failureOperation = (cause: Cause.Cause<unknown>): string | undefined => {
-  const failure = Cause.failureOption(cause);
+  const failure = Cause.findErrorOption(cause);
   if (Option.isNone(failure)) return undefined;
   const operation = (failure.value as { readonly operation?: unknown }).operation;
   return typeof operation === 'string' ? operation : undefined;

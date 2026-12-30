@@ -2,8 +2,8 @@ import { describe, expect, it } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HttpClient, HttpClientRequest, HttpClientResponse } from '@effect/platform';
 import { ConfigProvider, Effect, Layer, Logger, Redacted } from 'effect';
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { LictorConfig, sandboxSubjects, stateDirOf } from '../src/config.ts';
 import { GitHubClient } from '../src/github/client.ts';
 import { CredentialHealth } from '../src/github/credential-health.ts';
@@ -20,7 +20,7 @@ const config = (
     readonly autoAcceptInviters?: readonly string[];
   } = {},
 ) =>
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('pat-value'),
     expectedLogin: 'adiutriel',
     trustedSenders: ['edloidas'],
@@ -154,7 +154,7 @@ const run = (
           outcomes.push(yield* poller.pollOnce);
         }
         const accepted = options.acceptInvitations
-          ? yield* Effect.either(poller.acceptInvitations)
+          ? yield* Effect.result(poller.acceptInvitations)
           : undefined;
         return {
           outcomes,
@@ -165,7 +165,7 @@ const run = (
           backlog: yield* queue.backlog,
         };
       }).pipe(
-        Effect.provide(Logger.remove(Logger.defaultLogger)),
+        Effect.provide(Logger.layer([])),
         Effect.provide(
           (() => {
             const ConfigLive = Layer.succeed(
@@ -185,13 +185,13 @@ const run = (
             const QueueLive = Layer.effect(
               WorkQueue,
               Effect.map(WorkQueue, (queue) =>
-                WorkQueue.make({
+                WorkQueue.of({
                   ...queue,
                   receiveDelivery: (delivery) =>
                     Effect.sync(() => {
                       calls.push(`STORE ${delivery.id}`);
                     }).pipe(
-                      Effect.zipRight(
+                      Effect.andThen(
                         options.failCommit
                           ? Effect.fail(new QueueError({ operation: 'store', cause: 'disk full' }))
                           : queue.receiveDelivery(delivery),
@@ -199,9 +199,7 @@ const run = (
                     ),
                 }),
               ),
-            ).pipe(
-              Layer.provide(WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive))),
-            );
+            ).pipe(Layer.provide(WorkQueue.layer.pipe(Layer.provide(ConfigLive))));
             const client = HttpClient.make((request) => {
               calls.push(`${request.method} ${request.url}`);
               if (isInvitationList(request.url)) {
@@ -246,7 +244,7 @@ const run = (
             });
             const GitHubLive = Layer.succeed(
               GitHubClient,
-              GitHubClient.make({
+              GitHubClient.of({
                 reconcileReaction: () => Effect.void,
                 authenticated: Effect.succeed(
                   client.pipe(
@@ -260,19 +258,16 @@ const run = (
               Policy,
               parsePolicy(
                 `[limits]\nmaxQueueDepth = ${options.maxQueueDepth ?? 10_000}\n[repositories]\nallow = ["edloidas/lictor"]`,
-              ).pipe(Effect.map(Policy.make)),
+              ).pipe(Effect.map(Policy.of)),
             );
             const Services = Layer.mergeAll(
               ConfigLive,
               QueueLive,
               GitHubLive,
               PolicyLive,
-              CredentialHealth.Default,
+              CredentialHealth.layer,
             );
-            return Layer.merge(
-              NotificationPoller.DefaultWithoutDependencies.pipe(Layer.provide(Services)),
-              Services,
-            );
+            return Layer.merge(NotificationPoller.layer.pipe(Layer.provide(Services)), Services);
           })(),
         ),
       ),
@@ -290,8 +285,13 @@ describe('sandbox intake', () => {
     const read = (value: string) =>
       Effect.runPromise(
         sandboxSubjects.pipe(
-          Effect.withConfigProvider(
-            ConfigProvider.fromMap(new Map([['LICTOR_SANDBOX_SUBJECTS', value]])),
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnvRecord(
+                { LICTOR_SANDBOX_SUBJECTS: value },
+                { preserveEmptyStrings: true },
+              ),
+            ),
           ),
         ),
       );
@@ -602,7 +602,7 @@ describe('NotificationPoller', () => {
       acceptInvitations: true,
     });
 
-    expect(result.accepted?._tag).toBe('Right');
+    expect(result.accepted?._tag).toBe('Success');
     // Case-insensitive on the inviter, like every other login comparison.
     expect(accepts(result.calls)).toHaveLength(2);
     expect(result.calls.some((call) => call.includes('/repository_invitations/2'))).toBe(false);
@@ -614,7 +614,7 @@ describe('NotificationPoller', () => {
       acceptInvitations: true,
     });
 
-    expect(result.accepted?._tag).toBe('Right');
+    expect(result.accepted?._tag).toBe('Success');
     expect(result.calls.some((call) => call.includes('/user/repository_invitations'))).toBe(false);
   });
 
@@ -625,7 +625,7 @@ describe('NotificationPoller', () => {
       acceptInvitations: true,
     });
 
-    expect(result.accepted?._tag).toBe('Right');
+    expect(result.accepted?._tag).toBe('Success');
     expect(accepts(result.calls)).toHaveLength(0);
   });
 

@@ -18,7 +18,7 @@ const Main = Effect.gen(function* () {
         'Usage: bun cli <status|job.*|delivery.*|repository.*|policy.check|prune> [args] [--json]',
     });
   const config = yield* LictorConfig;
-  const response = yield* Effect.async<string, CliError>((resume) => {
+  const response = yield* Effect.callback<string, CliError>((resume) => {
     // Bytes, decoded once at the end: a reply arrives in chunks, and a chunk
     // can end inside a multi-byte character.
     const chunks: Buffer[] = [];
@@ -69,4 +69,4 @@ const Main = Effect.gen(function* () {
   });
 });
 
-BunRuntime.runMain(Main.pipe(Effect.provide(LictorConfig.Default)));
+BunRuntime.runMain(Main.pipe(Effect.provide(LictorConfig.layer)));

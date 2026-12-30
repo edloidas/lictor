@@ -12,12 +12,9 @@ describe('CredentialHealth', () => {
         const health = yield* CredentialHealth;
         expect(yield* health.isRejected).toBe(false);
 
-        yield* health.suspend.pipe(Effect.zipRight(health.suspend));
+        yield* health.suspend.pipe(Effect.andThen(health.suspend));
 
         expect(yield* health.isRejected).toBe(true);
-      }).pipe(
-        Effect.provide(CredentialHealth.Default),
-        Effect.provide(Logger.remove(Logger.defaultLogger)),
-      ),
+      }).pipe(Effect.provide(CredentialHealth.layer), Effect.provide(Logger.layer([]))),
     ));
 });

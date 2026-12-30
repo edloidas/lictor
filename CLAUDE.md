@@ -48,7 +48,7 @@ under it can differ per machine. Assume it may be absent: without it the command
 run bare, against whatever `.env` already holds.
 
 Where the references are in place and `bun dev` is run bare, the failure does not
-look like a configuration error. Bun loads `.env`, `Config.redacted` takes the
+look like a configuration error. Bun loads `.env`, `Config.Redacted` takes the
 literal `op://...` string without validating its shape, and the startup identity
 probe fails with `GitHub rejected the configured credential with status 401` —
 indistinguishable from a revoked token.
@@ -63,7 +63,7 @@ indistinguishable from a revoked token.
 - Runtime: Bun — never npm, yarn, or pnpm. `bunfig.toml` pins `minimumReleaseAge`
   to 3 days, so `bun add` of a freshly published version silently resolves to an
   older one
-- Effect throughout: services are `Effect.Service` classes, config is
+- Effect throughout: services are `Context.Service` classes, config is
   `Effect.Config`, payloads decode through `Effect.Schema`. No ad-hoc `async`
   functions in `src/` — an escape hatch there loses the error channel
 - Runs locally, and needs no inbound reachability. `GET /notifications` is the
@@ -76,7 +76,7 @@ indistinguishable from a revoked token.
 - **The poller stores, the delivery worker qualifies.** A notification names a
   thread, never the sender or the body, so qualification has to fetch — and doing
   that inside the poll loop puts GitHub failures outside the durable retry budget.
-  Enrichment failures are `NotificationError`, never `ParseError`, because
+  Enrichment failures are `NotificationError`, never `SchemaError`, because
   `isTerminalFailure` treats the latter as permanent
 - **A notification's `reason` is an exclusion list, never an allow list.** It
   describes the thread, not the activity that just landed on it, and GitHub does
@@ -150,10 +150,10 @@ indistinguishable from a revoked token.
   `recoverStale`, takeover and a resumed question. It holds through
   `approvalRequired`, after the budget check, and `job.approve` or `job.retry`
   releases the rows it held on
-- A throw inside `Effect.gen` is a defect, not a failure: `catchAll` never sees
+- A throw inside `Effect.gen` is a defect, not a failure: `Effect.catch` never sees
   it, so the recovery branches in the delivery worker are all bypassed and the
   loop dies. Wrap anything that throws — `JSON.parse` above all — in `Effect.try`
-- Secrets are `Config.redacted` and stay `Redacted` until the moment they are
+- Secrets are `Config.Redacted` and stay `Redacted` until the moment they are
   used, so a logged service or error trace cannot leak them
 - `SOUL.md` beside the database is the operator's persona: prepended to every
   agent prompt as trusted prose, re-read per job, bounded at 32 KiB, and the only
@@ -164,13 +164,9 @@ indistinguishable from a revoked token.
   the agent to look up. `HOME` is the workspace, so Codex also lists skills from the
   checkout's `.agents/skills`, and a pull request can ship one under the same name.
   Never move it under `.agents/`, where lictor's own sessions and reviews would load it
-- **In tests, provide `Service.DefaultWithoutDependencies`, not
-  `Service.Default`.** `Default` bakes in `FetchHttpClient.layer`, which wins over
-  any client provided from outside — a suite using `Default` silently calls the
-  real api.github.com. The bypassed stub is still constructed, so a log line in
-  its constructor is not evidence it is in use; only what it received is.
-  `test/service-wiring.test.ts` fails on any bare `.Default` of a service that
-  declares `dependencies:`
+- **Provide bare `Service.layer` in tests.** Only `src/main.ts` wires
+  `FetchHttpClient.layer`. Supply stub clients explicitly so a test can never
+  call the real GitHub API. Keep the guard in `test/service-wiring.test.ts`.
 - One decoder per `DeliverySource`, in `src/delivery-worker.ts`. Adding a producer
   means adding a member and the map forces its decoder into existence — nothing
   downstream assumes an envelope

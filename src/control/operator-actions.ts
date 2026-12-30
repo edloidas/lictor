@@ -1,20 +1,20 @@
 import { createHash } from 'node:crypto';
-import { HttpClientRequest } from '@effect/platform';
 import { Clock, Effect, Schema } from 'effect';
+import { HttpClientRequest } from 'effect/http';
 import type { GitHubClient } from '../github/client.ts';
 import type { Policy } from '../policy.ts';
 import type { WorkQueue } from '../queue/work-queue.ts';
 
-const positive = Schema.Number.pipe(Schema.int(), Schema.positive());
-const body = Schema.String.pipe(Schema.minLength(1), Schema.maxLength(8192));
+const positive = Schema.Int.check(Schema.isGreaterThan(0));
+const body = Schema.String.check(Schema.isBetweenLength(1, 8192));
 const target = {
   id: positive,
   number: positive,
-  repository: Schema.String.pipe(Schema.pattern(/^[\w.-]+\/[\w.-]+$/)),
+  repository: Schema.String.check(Schema.isPattern(/^[\w.-]+\/[\w.-]+$/)),
   account: Schema.String,
-  key: Schema.String.pipe(Schema.pattern(/^[\w-]{8,100}$/)),
+  key: Schema.String.check(Schema.isPattern(/^[\w-]{8,100}$/)),
 };
-const Action = Schema.Union(
+const Action = Schema.Union([
   Schema.Struct({ ...target, command: Schema.Literal('operator.reply'), body }),
   Schema.Struct({
     ...target,
@@ -25,13 +25,13 @@ const Action = Schema.Union(
   Schema.Struct({
     ...target,
     command: Schema.Literal('operator.notify'),
-    recipient: Schema.String.pipe(Schema.pattern(/^[\w-]+$/)),
+    recipient: Schema.String.check(Schema.isPattern(/^[\w-]+$/)),
     body,
   }),
   Schema.Struct({
     ...target,
     command: Schema.Literal('operator.react'),
-    content: Schema.Literal('+1', '-1', 'laugh', 'hooray', 'heart'),
+    content: Schema.Literals(['+1', '-1', 'laugh', 'hooray', 'heart']),
   }),
   Schema.Struct({
     ...target,
@@ -40,7 +40,7 @@ const Action = Schema.Union(
     answerUrl: Schema.String,
   }),
   Schema.Struct({ ...target, command: Schema.Literal('operator.cancel') }),
-);
+]);
 const receipt = Schema.Struct({ id: positive });
 const comment = Schema.Struct({
   id: positive,
@@ -51,17 +51,17 @@ const refuse = Effect.fail('OPERATOR_DENIED');
 export const operate = (
   command: string,
   raw: string,
-  queue: WorkQueue,
-  policy: Policy,
+  queue: typeof WorkQueue.Service,
+  policy: typeof Policy.Service,
   account: string,
   visible: (repository: string, number: number) => boolean,
-  github?: GitHubClient,
+  github?: typeof GitHubClient.Service,
 ) =>
   Effect.gen(function* () {
-    const fields = yield* Schema.decodeUnknown(
-      Schema.parseJson(Schema.Record({ key: Schema.String, value: Schema.Unknown })),
+    const fields = yield* Schema.decodeUnknownEffect(
+      Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
     )(raw);
-    const a = yield* Schema.decodeUnknown(Action)(
+    const a = yield* Schema.decodeUnknownEffect(Action)(
       { ...fields, command },
       { onExcessProperty: 'error' },
     );
@@ -88,13 +88,16 @@ export const operate = (
     if (cached && cached.digest !== digest) return yield* refuse;
     if (a.command === 'operator.submit') {
       const ref = `operator-${digest}`;
-      if (cached?.receipt) return yield* Schema.decodeUnknown(Schema.parseJson())(cached.receipt);
+      if (cached?.receipt)
+        return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(
+          cached.receipt,
+        );
       if (!github || !a.body.trim()) return yield* refuse;
       const client = yield* github.authenticated;
       const path = `/repos/${a.repository}/issues/${a.number}`;
       const response = yield* client.get(path);
       if (response.status !== 200) return yield* refuse;
-      const issue = yield* Schema.decodeUnknown(
+      const issue = yield* Schema.decodeUnknownEffect(
         Schema.Struct({
           number: positive,
           title: Schema.String,
@@ -166,7 +169,10 @@ export const operate = (
       /@[\w-]/.test(a.body)
     )
       return yield* refuse;
-    if (cached?.receipt) return yield* Schema.decodeUnknown(Schema.parseJson())(cached.receipt);
+    if (cached?.receipt)
+      return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(
+        cached.receipt,
+      );
     const client =
       github && (!local || a.command === 'operator.resume')
         ? yield* github.authenticated
@@ -177,7 +183,7 @@ export const operate = (
       if (!commentId || !/^\d+$/.test(commentId)) return yield* refuse;
       const response = yield* client.get(`/repos/${a.repository}/issues/comments/${commentId}`);
       if (response.status !== 200) return yield* refuse;
-      const answer = yield* Schema.decodeUnknown(
+      const answer = yield* Schema.decodeUnknownEffect(
         Schema.Struct({ html_url: Schema.String, user: Schema.Struct({ login: Schema.String }) }),
       )(yield* response.json);
       const author = answer.user.login.toLowerCase();
@@ -196,7 +202,10 @@ export const operate = (
       return yield* refuse;
     const prior = yield* queue.reserveAction(a.key, digest, a.id, a.command, now);
     if (prior.digest !== digest) return yield* refuse;
-    if (prior.receipt) return yield* Schema.decodeUnknown(Schema.parseJson())(prior.receipt);
+    if (prior.receipt)
+      return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(
+        prior.receipt,
+      );
     const finish = (result: object) =>
       queue.settleAction(a.key, JSON.stringify(result)).pipe(Effect.as(result));
     if (local && !prior.inserted) return yield* Effect.fail('OPERATOR_UNRESOLVED');
@@ -247,7 +256,7 @@ export const operate = (
       for (let page = 1; page <= 10; page++) {
         const response = yield* client.get(`${url}?per_page=100&page=${page}&since=${since}`);
         if (response.status !== 200) return yield* refuse;
-        const rows = yield* Schema.decodeUnknown(Schema.Array(comment))(yield* response.json);
+        const rows = yield* Schema.decodeUnknownEffect(Schema.Array(comment))(yield* response.json);
         const found = rows.find(
           (c) => c.user.login.toLowerCase() === account && c.body.endsWith(marker),
         );
@@ -262,7 +271,7 @@ export const operate = (
     }
     const payload = react ? { content: a.content } : { body: `${message}\n\n${marker}` };
     const response = yield* client.execute(
-      HttpClientRequest.post(url).pipe(HttpClientRequest.bodyUnsafeJson(payload)),
+      HttpClientRequest.post(url).pipe(HttpClientRequest.bodyJsonUnsafe(payload)),
     );
     if (
       response.status >= 400 &&
@@ -275,5 +284,5 @@ export const operate = (
     }
     if (response.status !== 201 && response.status !== 200)
       return yield* Effect.fail('OPERATOR_UNRESOLVED');
-    return yield* landed((yield* Schema.decodeUnknown(receipt)(yield* response.json)).id);
+    return yield* landed((yield* Schema.decodeUnknownEffect(receipt)(yield* response.json)).id);
   });

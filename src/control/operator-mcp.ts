@@ -59,9 +59,9 @@ const tools = [
 ];
 const rpc = Schema.Struct({
   jsonrpc: Schema.Literal('2.0'),
-  id: Schema.optional(Schema.Union(Schema.String, Schema.Number)),
+  id: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
   method: Schema.String,
-  params: Schema.optional(Schema.Record({ key: Schema.String, value: Schema.Unknown })),
+  params: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
 });
 const envelope = Schema.Struct({
   ok: Schema.Boolean,
@@ -69,7 +69,7 @@ const envelope = Schema.Struct({
   error: Schema.optional(Schema.Struct({ code: Schema.String })),
 });
 const request = (name: string, args: unknown) =>
-  Effect.async<string, Error>((resume) => {
+  Effect.callback<string, Error>((resume) => {
     const socket = createConnection(path);
     let output = '';
     socket.setEncoding('utf8');
@@ -89,7 +89,7 @@ const request = (name: string, args: unknown) =>
   });
 const handle = (line: string) =>
   Effect.gen(function* () {
-    const msg = yield* Schema.decodeUnknown(Schema.parseJson(rpc))(line);
+    const msg = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(rpc))(line);
     const { id, method, params } = msg;
     if (id === undefined) return;
     const send = (result: unknown) => ({ jsonrpc: '2.0', id, result });
@@ -113,7 +113,7 @@ const handle = (line: string) =>
     const match = tools.find((t) => t.name === params?.name);
     if (!match) return error(-32602, 'Unknown tool');
     const reply = yield* request(match.name, params?.arguments ?? {}).pipe(
-      Effect.flatMap(Schema.decodeUnknown(Schema.parseJson(envelope))),
+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(envelope))),
       Effect.option,
     );
     if (reply._tag === 'None') return error(-32603, 'Operator unavailable');
@@ -148,7 +148,7 @@ for await (const chunk of Bun.stdin.stream()) {
     }
     const response = await Effect.runPromise(
       handle(input.slice(0, end)).pipe(
-        Effect.catchAll(() =>
+        Effect.catch(() =>
           Effect.succeed({
             jsonrpc: '2.0',
             id: null,

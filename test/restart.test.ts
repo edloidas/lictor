@@ -2,12 +2,13 @@ import { describe, expect, it } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HttpClient, HttpClientRequest, HttpClientResponse } from '@effect/platform';
 import { Effect, Layer, Logger, Redacted } from 'effect';
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { DeliveryWorker } from '../src/delivery-worker.ts';
 import { AgentExecutor } from '../src/executor/agent-executor.ts';
 import { GitHubClient } from '../src/github/client.ts';
+import type { GitHubCredentialError } from '../src/github/credential.ts';
 import { CredentialHealth } from '../src/github/credential-health.ts';
 import { GitHubIdentity } from '../src/github/identity.ts';
 import { OutboxWorker } from '../src/outbox-worker.ts';
@@ -54,7 +55,7 @@ const lifetime = (
 ) => {
   const ConfigLive = Layer.succeed(
     LictorConfig,
-    LictorConfig.make({
+    LictorConfig.of({
       githubToken: Redacted.make('test-token'),
       expectedLogin: 'adiutriel',
       trustedSenders: ['edloidas'],
@@ -78,11 +79,11 @@ const lifetime = (
       notificationPollMs: 60_000,
     }),
   );
-  const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
+  const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
   const ExecutorLive = Layer.effect(
     AgentExecutor,
     Effect.map(WorkQueue, (queue) =>
-      AgentExecutor.make({
+      AgentExecutor.of({
         enabled: true,
         execute: (work, _workdir, _timeoutMs, jobId, attempt) =>
           Effect.gen(function* () {
@@ -90,7 +91,8 @@ const lifetime = (
             if (work.subject.number !== 17 || work.answerUrl !== undefined) {
               return { status: 'completed' as const, summary: 'done' };
             }
-            if (jobId === undefined) return yield* Effect.dieMessage('executed without a job id');
+            if (jobId === undefined)
+              return yield* Effect.die(new Error('executed without a job id'));
             yield* queue.recordAudit({
               jobId,
               repository: work.repository,
@@ -108,11 +110,11 @@ const lifetime = (
     parsePolicy(
       '[defaults]\nexecution = "automatic"\n[repositories]\nallow = ["edloidas/lictor"]',
       ['edloidas'],
-    ).pipe(Effect.map(Policy.make)),
+    ).pipe(Effect.map(Policy.of)),
   );
   const WorkspaceLive = Layer.succeed(
     RepositoryWorkspace,
-    RepositoryWorkspace.make({
+    RepositoryWorkspace.of({
       acquire: () => Effect.succeed({ path: stateDirOf(path) }),
       release: () => Effect.void,
       sweep: () => Effect.void,
@@ -164,9 +166,14 @@ const lifetime = (
   );
   const GitHubLive = Layer.succeed(
     GitHubClient,
-    GitHubClient.make({
+    GitHubClient.of({
       authenticated: Effect.succeed(
-        client.pipe(HttpClient.mapRequest(HttpClientRequest.prependUrl('https://api.github.test'))),
+        client.pipe(
+          HttpClient.mapRequestEffect(
+            (request): Effect.Effect<HttpClientRequest.HttpClientRequest, GitHubCredentialError> =>
+              Effect.succeed(HttpClientRequest.prependUrl(request, 'https://api.github.test')),
+          ),
+        ),
       ),
       addReaction: () => Effect.succeed(undefined),
       reconcileReaction: (repository, target, content) =>
@@ -177,7 +184,7 @@ const lifetime = (
   );
   const IdentityLive = Layer.succeed(
     GitHubIdentity,
-    GitHubIdentity.make({
+    GitHubIdentity.of({
       verified: Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }),
     }),
   );
@@ -190,23 +197,21 @@ const lifetime = (
     WorkspaceLive,
     GitHubLive,
     IdentityLive,
-    CredentialHealth.Default,
+    CredentialHealth.layer,
   );
   return Layer.mergeAll(
     Services,
-    Worker.DefaultWithoutDependencies.pipe(Layer.provide(Services)),
-    DeliveryWorker.DefaultWithoutDependencies.pipe(Layer.provide(Services)),
-    OutboxWorker.DefaultWithoutDependencies.pipe(Layer.provide(Services)),
+    Worker.layer.pipe(Layer.provide(Services)),
+    DeliveryWorker.layer.pipe(Layer.provide(Services)),
+    OutboxWorker.layer.pipe(Layer.provide(Services)),
   );
 };
 
 type Lifetime = ReturnType<typeof lifetime>;
 
-const live = <A, E>(effect: Effect.Effect<A, E, Layer.Layer.Success<Lifetime>>, layer: Lifetime) =>
+const live = <A, E>(effect: Effect.Effect<A, E, Layer.Success<Lifetime>>, layer: Lifetime) =>
   Effect.runPromise(
-    Effect.scoped(
-      effect.pipe(Effect.provide(layer), Effect.provide(Logger.remove(Logger.defaultLogger))),
-    ),
+    Effect.scoped(effect.pipe(Effect.provide(layer), Effect.provide(Logger.layer([])))),
   );
 
 describe('restart over a reopened database', () => {

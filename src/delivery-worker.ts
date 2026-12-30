@@ -1,4 +1,4 @@
-import { Cause, Clock, Data, Effect, type ParseResult, Schedule } from 'effect';
+import { Cause, Clock, Context, Data, Effect, Layer, Schedule, type Schema } from 'effect';
 import { isTagged } from 'effect/Predicate';
 import { LictorConfig } from './config.ts';
 import { describeCause } from './diagnostics.ts';
@@ -34,8 +34,8 @@ class InvalidStoredDelivery extends Data.TaggedError('InvalidStoredDelivery')<{
  */
 export const isTerminalFailure = (
   error: unknown,
-): error is InvalidStoredDelivery | ParseResult.ParseError =>
-  isTagged('InvalidStoredDelivery')(error) || isTagged('ParseError')(error);
+): error is InvalidStoredDelivery | Schema.SchemaError =>
+  isTagged('InvalidStoredDelivery')(error) || isTagged('SchemaError')(error);
 
 type ProcessRequirements = GitHubClient | GitHubIdentity | LictorConfig | Policy | WorkQueue;
 
@@ -63,7 +63,7 @@ const acknowledge = (work: WorkItem, context: ContextRef, jobId: number) =>
     const input = JSON.stringify({ target: context, content });
     const outcome = yield* github.addReaction(work.repository, context, content).pipe(
       Effect.as('ok'),
-      Effect.catchAll((error) =>
+      Effect.catch((error) =>
         Effect.logWarning('Could not acknowledge queued work').pipe(
           Effect.annotateLogs({ job: jobId, repository: work.repository, reason: error.message }),
           Effect.as('react_failed'),
@@ -79,8 +79,8 @@ const acknowledge = (work: WorkItem, context: ContextRef, jobId: number) =>
       outcome,
     });
   }).pipe(
-    Effect.catchAllCause((cause) =>
-      Cause.isInterruptedOnly(cause)
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
         ? Effect.interrupt
         : Effect.logWarning('Acknowledgement failed').pipe(
             Effect.annotateLogs({ job: jobId, reason: describeCause(cause) }),
@@ -95,7 +95,7 @@ const processBySource: Record<
   ) => Effect.Effect<
     IntakeDecision,
     | InvalidStoredDelivery
-    | ParseResult.ParseError
+    | Schema.SchemaError
     | NotificationError
     | GitHubIdentityError
     | QueueError,
@@ -283,7 +283,7 @@ const processBySource: Record<
             },
           })
           .pipe(
-            Effect.catchAll((error) =>
+            Effect.catch((error) =>
               Effect.logWarning('Could not arm the thread live window').pipe(
                 Effect.annotateLogs({
                   job: enqueued.jobId,
@@ -301,115 +301,112 @@ const processBySource: Record<
     }),
 };
 
-export class DeliveryWorker extends Effect.Service<DeliveryWorker>()('DeliveryWorker', {
-  effect: Effect.gen(function* () {
-    const config = yield* LictorConfig;
-    const queue = yield* WorkQueue;
-    const runOnce = Effect.gen(function* () {
-      const stored = yield* queue.claimDelivery;
-      if (stored === undefined) return false;
-      const backoff = Effect.sleep(
-        Math.min(
-          config.workerRetryBaseMs * 2 ** Math.max(0, stored.attempts - 1),
-          DELIVERY_BACKOFF_CAP_MS,
+const makeDeliveryWorker = Effect.gen(function* () {
+  const config = yield* LictorConfig;
+  const queue = yield* WorkQueue;
+  const runOnce = Effect.gen(function* () {
+    const stored = yield* queue.claimDelivery;
+    if (stored === undefined) return false;
+    const backoff = Effect.sleep(
+      Math.min(
+        config.workerRetryBaseMs * 2 ** Math.max(0, stored.attempts - 1),
+        DELIVERY_BACKOFF_CAP_MS,
+      ),
+    );
+    const process = Effect.gen(function* () {
+      const decision = yield* processBySource[stored.source](stored);
+      yield* queue.finishDelivery(stored.id, stored.attempts, 'completed', undefined, decision);
+    });
+    // Raced, not forked: qualification outlasts the lease on a slow enough
+    // repository, and a renewal that fails means the daemon tick already
+    // reclaimed the row — carrying on would work a delivery someone else owns.
+    const keepLease = Effect.forever(
+      Effect.sleep('1 second').pipe(
+        Effect.andThen(queue.heartbeatDelivery(stored.id, stored.attempts)),
+      ),
+    );
+    yield* Effect.raceFirst(process, keepLease).pipe(
+      // Absorbed, never retried: every branch below writes, and the claim is
+      // gone. A renewal that failed for some other reason still resolves when
+      // the lease runs out — guessing the other way corrupts a live claim.
+      Effect.catchIf(isClaimLost, (error) =>
+        Effect.logWarning('Abandoned a delivery this worker no longer holds').pipe(
+          Effect.annotateLogs({
+            delivery: stored.id,
+            attempt: stored.attempts,
+            operation: error.operation,
+          }),
         ),
-      );
-      const process = Effect.gen(function* () {
-        const decision = yield* processBySource[stored.source](stored);
-        yield* queue.finishDelivery(stored.id, stored.attempts, 'completed', undefined, decision);
-      });
-      // Raced, not forked: qualification outlasts the lease on a slow enough
-      // repository, and a renewal that fails means the daemon tick already
-      // reclaimed the row — carrying on would work a delivery someone else owns.
-      const keepLease = Effect.forever(
-        Effect.sleep('1 second').pipe(
-          Effect.zipRight(queue.heartbeatDelivery(stored.id, stored.attempts)),
-        ),
-      );
-      yield* Effect.raceFirst(process, keepLease).pipe(
-        // Absorbed, never retried: every branch below writes, and the claim is
-        // gone. A renewal that failed for some other reason still resolves when
-        // the lease runs out — guessing the other way corrupts a live claim.
-        Effect.catchIf(isClaimLost, (error) =>
-          Effect.logWarning('Abandoned a delivery this worker no longer holds').pipe(
-            Effect.annotateLogs({
-              delivery: stored.id,
-              attempt: stored.attempts,
-              operation: error.operation,
-            }),
-          ),
-        ),
-        // ! A dead credential says nothing about the delivery, and `failed` is
-        // ! terminal and memoized — condemning one would destroy the whole inbox
-        // ! at SQLite speed while shutdown propagates. Retry instead.
-        Effect.catchTag('GitHubIdentityError', (error) =>
-          queue
-            .retryDelivery(stored.id, stored.attempts, String(error), false)
-            .pipe(Effect.zipRight(Effect.sleep(config.workerRetryBaseMs))),
-        ),
-        Effect.catchTag('QueueError', (error) => {
-          // The opt-out refunds the attempt, so `attempts` does not climb on this
-          // path and `backoff` would never ramp. Sleep the cap directly.
-          const queueFull = isQueueFull(error);
-          return queue
-            .retryDelivery(stored.id, stored.attempts, String(error), !queueFull)
-            .pipe(Effect.zipRight(queueFull ? Effect.sleep(DELIVERY_BACKOFF_CAP_MS) : backoff));
-        }),
-        Effect.catchIf(isTerminalFailure, (error) =>
-          // Terminal row: nothing reads it again, so log the reason here.
-          Effect.logError('Delivery failed permanently').pipe(
-            Effect.annotateLogs({
-              delivery: stored.id,
-              event: stored.event,
-              reason: describeCause(Cause.fail(error)),
-            }),
-            Effect.zipRight(
-              queue.finishDelivery(
-                stored.id,
-                stored.attempts,
-                'failed',
-                'DELIVERY_PROCESSING_FAILED',
-              ),
+      ),
+      // ! A dead credential says nothing about the delivery, and `failed` is
+      // ! terminal and memoized — condemning one would destroy the whole inbox
+      // ! at SQLite speed while shutdown propagates. Retry instead.
+      Effect.catchTag('GitHubIdentityError', (error) =>
+        queue
+          .retryDelivery(stored.id, stored.attempts, String(error), false)
+          .pipe(Effect.andThen(Effect.sleep(config.workerRetryBaseMs))),
+      ),
+      Effect.catchTag('QueueError', (error) => {
+        // The opt-out refunds the attempt, so `attempts` does not climb on this
+        // path and `backoff` would never ramp. Sleep the cap directly.
+        const queueFull = isQueueFull(error);
+        return queue
+          .retryDelivery(stored.id, stored.attempts, String(error), !queueFull)
+          .pipe(Effect.andThen(queueFull ? Effect.sleep(DELIVERY_BACKOFF_CAP_MS) : backoff));
+      }),
+      Effect.catchIf(isTerminalFailure, (error) =>
+        // Terminal row: nothing reads it again, so log the reason here.
+        Effect.logError('Delivery failed permanently').pipe(
+          Effect.annotateLogs({
+            delivery: stored.id,
+            event: stored.event,
+            reason: describeCause(Cause.fail(error)),
+          }),
+          Effect.andThen(
+            queue.finishDelivery(
+              stored.id,
+              stored.attempts,
+              'failed',
+              'DELIVERY_PROCESSING_FAILED',
             ),
           ),
         ),
-        // Retry rather than condemn: only parse/schema failures are provably
-        // permanent (named above); the attempt budget stops the rest looping.
-        Effect.catchAllCause((cause) =>
-          Cause.isInterruptedOnly(cause)
-            ? Effect.interrupt
-            : // Logged per retry: the eventual terminal flip writes only the row.
-              Effect.logWarning('Retrying failed delivery')
-                .pipe(
-                  Effect.annotateLogs({
-                    delivery: stored.id,
-                    event: stored.event,
-                    reason: describeCause(cause),
-                  }),
-                )
-                .pipe(
-                  Effect.zipRight(
-                    queue
-                      .retryDelivery(stored.id, stored.attempts, describeCause(cause), true)
-                      .pipe(Effect.zipRight(backoff)),
-                  ),
+      ),
+      // Retry rather than condemn: only parse/schema failures are provably
+      // permanent (named above); the attempt budget stops the rest looping.
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : // Logged per retry: the eventual terminal flip writes only the row.
+            Effect.logWarning('Retrying failed delivery')
+              .pipe(
+                Effect.annotateLogs({
+                  delivery: stored.id,
+                  event: stored.event,
+                  reason: describeCause(cause),
+                }),
+              )
+              .pipe(
+                Effect.andThen(
+                  queue
+                    .retryDelivery(stored.id, stored.attempts, describeCause(cause), true)
+                    .pipe(Effect.andThen(backoff)),
                 ),
-        ),
-      );
-      return true;
-    });
-    const drain = Effect.repeat(runOnce, { until: (processed) => !processed }).pipe(Effect.asVoid);
-    const run = drain.pipe(
-      Effect.catchAllCause((cause) => Effect.logError('Delivery worker cycle failed', cause)),
-      Effect.repeat(Schedule.spaced(`${config.workerPollMs} millis`)),
+              ),
+      ),
     );
-    return { runOnce, drain, run };
-  }),
-  dependencies: [
-    LictorConfig.Default,
-    WorkQueue.Default,
-    GitHubClient.Default,
-    GitHubIdentity.Default,
-    Policy.Default,
-  ],
-}) {}
+    return true;
+  });
+  const drain = Effect.repeat(runOnce, { until: (processed) => !processed }).pipe(Effect.asVoid);
+  const run = drain.pipe(
+    Effect.catchCause((cause) => Effect.logError('Delivery worker cycle failed', cause)),
+    Effect.repeat(Schedule.spaced(`${config.workerPollMs} millis`)),
+  );
+  return { runOnce, drain, run };
+});
+export class DeliveryWorker extends Context.Service<
+  DeliveryWorker,
+  Effect.Success<typeof makeDeliveryWorker>
+>()('DeliveryWorker') {
+  static readonly layer = Layer.effect(DeliveryWorker, makeDeliveryWorker);
+}

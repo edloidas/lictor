@@ -36,9 +36,9 @@ export const scheduleTick = Effect.gen(function* () {
           const data = yield* response.json.pipe(Effect.timeout('10 seconds'));
           const more = response.headers.link?.includes('rel="next"');
           if (row.event?.startsWith('ci_')) {
-            const decoded = yield* Schema.decodeUnknown(
+            const decoded = yield* Schema.decodeUnknownEffect(
               Schema.Struct({
-                total_count: Schema.NonNegativeInt,
+                total_count: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
                 check_runs: Schema.Array(Schema.Unknown),
               }),
             )(data);
@@ -53,12 +53,12 @@ export const scheduleTick = Effect.gen(function* () {
         }
       }
       yield* q.fireTask(row, yield* Clock.currentTimeMillis);
-    }).pipe(Effect.catchAll(() => Effect.logWarning('Task condition unavailable')));
+    }).pipe(Effect.catch(() => Effect.logWarning('Task condition unavailable')));
   }
 });
 export const scheduler = Effect.forever(
   scheduleTick.pipe(
-    Effect.catchAll(() => Effect.logWarning('Task scheduler unavailable')),
-    Effect.zipRight(Effect.sleep('10 seconds')),
+    Effect.catch(() => Effect.logWarning('Task scheduler unavailable')),
+    Effect.andThen(Effect.sleep('10 seconds')),
   ),
 );

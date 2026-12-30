@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { HttpClient, HttpClientRequest, HttpClientResponse } from '@effect/platform';
 import { Effect, Exit, Layer, Ref } from 'effect';
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { GitHubClient } from '../src/github/client.ts';
 import { qualifyNotification } from '../src/notifications/qualify.ts';
 import type { NotificationThread } from '../src/notifications/thread.ts';
@@ -84,7 +84,7 @@ const run = <A, E>(
         const client = HttpClient.make((request) => {
           const body = request.body;
           return Ref.update(requests, (items) => [...items, request.url]).pipe(
-            Effect.zipRight(
+            Effect.andThen(
               body._tag === 'Uint8Array'
                 ? Ref.update(bodies, (items) => [
                     ...items,
@@ -109,7 +109,7 @@ const run = <A, E>(
         });
         const GitHubLive = Layer.succeed(
           GitHubClient,
-          GitHubClient.make({
+          GitHubClient.of({
             reconcileReaction: () => Effect.void,
             authenticated: Effect.succeed(
               client.pipe(
@@ -1138,14 +1138,12 @@ describe('qualifyNotification', () => {
     expect((await workFor(body))?.sender).toBe('edloidas');
   });
 
-  // ! Known divergence, and the only one left. GitHub reads the dedented fence
-  // ! as opening a new block and swallows what follows as code; `Bun.markdown`
-  // ! closes the list's fence instead, so the mention is read. It survives
-  // ! because closing it means re-deriving fence indent rules by hand, which is
-  // ! the mechanism this module exists to be rid of.
-  it('diverges from GitHub under a list fence closed from the margin', async () => {
+  // Bun 1.5 follows GitHub here. In 1.4 the dedented fence closed the list block.
+  it('respects the runtime parser for a list fence closed from the margin', async () => {
     const body = '- ```\n  code\n```\nafter @adiutriel do Y';
-    expect((await workFor(body))?.sender).toBe('edloidas');
+    const work = await workFor(body);
+    if (Bun.semver.satisfies(Bun.version, '<1.5.0')) expect(work?.sender).toBe('edloidas');
+    else expect(work).toBeUndefined();
   });
 
   // ! Trust decides before the body is read. `Bun.markdown` needs seconds on a

@@ -1,16 +1,27 @@
 import { createHash } from 'node:crypto';
-import { Schema } from 'effect';
+import { Option, Schema, SchemaTransformation } from 'effect';
+
+export const optionalNullable = <S extends Schema.Constraint>(schema: S) =>
+  Schema.optionalKey(Schema.NullOr(schema)).pipe(
+    Schema.decodeTo(
+      Schema.optionalKey(Schema.toType(schema)),
+      SchemaTransformation.transformOptional<S['Type'], S['Type'] | null>({
+        decode: Option.filter((value) => value !== null),
+        encode: (value) => value,
+      }),
+    ),
+  );
 
 export const NotificationThread = Schema.Struct({
   id: Schema.String,
   unread: Schema.Boolean,
   reason: Schema.String,
   updated_at: Schema.String,
-  last_read_at: Schema.optionalWith(Schema.String, { nullable: true }),
+  last_read_at: optionalNullable(Schema.String),
   subject: Schema.Struct({
     title: Schema.String,
     url: Schema.String,
-    latest_comment_url: Schema.optionalWith(Schema.String, { nullable: true }),
+    latest_comment_url: optionalNullable(Schema.String),
     // GitHub sends types we do not enumerate (Discussion, CheckSuite, ...);
     // rejecting one would drop the whole poll page.
     type: Schema.String,
@@ -24,10 +35,10 @@ export type NotificationThread = Schema.Schema.Type<typeof NotificationThread>;
 
 export const NotificationThreads = Schema.Array(NotificationThread);
 
-export const decodeThreads = Schema.decodeUnknown(NotificationThreads);
+export const decodeThreads = Schema.decodeUnknownEffect(NotificationThreads);
 
 /** For a single thread read back out of the durable inbox. */
-export const decodeThread = Schema.decodeUnknown(NotificationThread);
+export const decodeThread = Schema.decodeUnknownEffect(NotificationThread);
 
 /**
  * Reasons that can never carry a mention, and are therefore not worth fetching.

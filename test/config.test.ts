@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ConfigProvider, Effect, Layer } from 'effect';
+import { Effect } from 'effect';
 import { LictorConfig, legacyStateConflict } from '../src/config.ts';
 
 const required = new Map([
@@ -11,14 +11,21 @@ const required = new Map([
 ]);
 
 const load = (values: Map<string, string>) =>
-  Effect.provide(
-    LictorConfig,
-    LictorConfig.Default.pipe(
-      Layer.provide(Layer.setConfigProvider(ConfigProvider.fromMap(values))),
-    ),
-  );
+  Effect.provide(LictorConfig, LictorConfig.fromEnv(Object.fromEntries(values)));
 
 describe('LictorConfig', () => {
+  test('an explicitly empty sandbox scope cannot enable unrestricted polling', async () => {
+    const values = new Map(required);
+    values.set('LICTOR_SANDBOX_SUBJECTS', '');
+    await expect(Effect.runPromise(load(values))).rejects.toThrow('Expected comma-separated');
+  });
+
+  test('keeps the configured token out of diagnostics', async () => {
+    const config = await Effect.runPromise(load(required));
+    expect(String(config.githubToken)).not.toContain('test-token');
+    expect(JSON.stringify(config)).not.toContain('test-token');
+  });
+
   test('enables autonomous execution when no executor is configured', async () => {
     expect((await Effect.runPromise(load(required))).executor).toBe('codex');
   });
@@ -100,6 +107,11 @@ describe('LictorConfig', () => {
 
   test.each([
     ['LICTOR_WORKER_POLL_MS', '0'],
+    ['LICTOR_SANDBOX_SUBJECTS', 'owner/repo#1,invalid'],
+    ['LICTOR_SANDBOX_SUBJECTS', ''],
+    ['LICTOR_ROOT_TOKENS', '49999'],
+    ['LICTOR_CODEX_SANDBOX', 'unrestricted'],
+    ['LICTOR_GITHUB_LOGIN', '  '],
     ['LICTOR_WORKER_MAX_ATTEMPTS', '-1'],
     ['LICTOR_EXECUTOR_TIMEOUT_MS', '86400001'],
     ['LICTOR_EXECUTOR_OUTPUT_BYTES', '1.5'],

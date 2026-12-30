@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { Cause, Data, FiberId } from 'effect';
+import { Cause, Data } from 'effect';
 import { describeCause } from '../src/diagnostics.ts';
 
 class Sample extends Data.TaggedError('Sample')<{
@@ -52,7 +52,7 @@ describe('describeCause', () => {
   });
 
   it('reports interruption as itself, not as a failure', () => {
-    expect(describeCause(Cause.interrupt(FiberId.none))).toBe('Interrupted');
+    expect(describeCause(Cause.interrupt())).toBe('Interrupted');
   });
 
   it('falls back to a tag when there is no message', () => {

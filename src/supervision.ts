@@ -24,7 +24,7 @@ export const supervisor =
         if (Exit.isSuccess(exit)) {
           return completes === 'never' ? fatal(`The ${name} stopped`) : Effect.void;
         }
-        return Cause.isInterruptedOnly(exit.cause)
+        return Cause.hasInterruptsOnly(exit.cause)
           ? Effect.void
           : fatal(`The ${name} stopped`, exit.cause);
       }),

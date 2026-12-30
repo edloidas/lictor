@@ -1,15 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import {
-  Chunk,
-  Effect,
-  Exit,
-  Fiber,
-  Layer,
-  Option,
-  Redacted,
-  TestClock,
-  TestContext,
-} from 'effect';
+import { Effect, Exit, Fiber, Layer, Redacted } from 'effect';
+import { TestClock } from 'effect/testing';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import {
   credentialExpiryWatch,
@@ -28,7 +19,7 @@ import { QueueError, WorkQueue } from '../src/queue/work-queue.ts';
 import type { FatalAction } from '../src/supervision.ts';
 import type { WorkItem } from '../src/work-item.ts';
 
-const config = LictorConfig.make({
+const config = LictorConfig.of({
   githubToken: Redacted.make('test-token'),
   expectedLogin: 'adiutriel',
   trustedSenders: ['edloidas'],
@@ -54,23 +45,24 @@ const config = LictorConfig.make({
 
 const live: VerifiedIdentity = { login: 'adiutriel', tokenExpiresAt: undefined };
 
-// `TestClock.adjust` supervises no fibers under a bare `TestContext`: it yields a
-// few real-timer turns and warps. A double parked on a real timer ahead of the
-// first sleep — none does today — would see the clock move before that sleep is
-// registered. Hold until the fiber has a sleep on the clock, or has ended.
+// Wait for the first scheduled sleep before advancing the test clock.
 const forkSleeping = <A, E, R>(self: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
-    const before = Chunk.size(yield* TestClock.sleeps());
-    const fiber = yield* Effect.fork(self);
+    const before = yield* TestClock.testClockWith((clock) =>
+      Effect.sync(() => clock.stateUnsafe().sleeps.length),
+    );
+    const fiber = yield* Effect.forkChild(self);
     const deadline = performance.now() + 3000;
     while (
-      Chunk.size(yield* TestClock.sleeps()) === before &&
-      Option.isNone(yield* Fiber.poll(fiber))
+      (yield* TestClock.testClockWith((clock) =>
+        Effect.sync(() => clock.stateUnsafe().sleeps.length),
+      )) === before &&
+      fiber.pollUnsafe() === undefined
     ) {
       if (performance.now() > deadline) {
-        return yield* Effect.dieMessage('The forked fiber never reached the test clock');
+        return yield* Effect.die(new Error('The forked fiber never reached the test clock'));
       }
-      yield* Effect.yieldNow();
+      yield* Effect.yieldNow;
     }
     return fiber;
   });
@@ -78,19 +70,19 @@ const forkSleeping = <A, E, R>(self: Effect.Effect<A, E, R>) =>
 const run = <A, E>(
   effect: Effect.Effect<A, E, WorkQueue | CredentialHealth | GitHubIdentity>,
   verified: Effect.Effect<VerifiedIdentity, GitHubIdentityError> = Effect.succeed(live),
-  overlay: (queue: WorkQueue) => WorkQueue = (queue) => queue,
+  overlay: (queue: typeof WorkQueue.Service) => typeof WorkQueue.Service = (queue) => queue,
 ) => {
   const ConfigLive = Layer.succeed(LictorConfig, config);
   const QueueLive = Layer.effect(WorkQueue, Effect.map(WorkQueue, overlay)).pipe(
-    Layer.provide(WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive))),
+    Layer.provide(WorkQueue.layer.pipe(Layer.provide(ConfigLive))),
   );
   const services = Layer.mergeAll(
     QueueLive,
-    CredentialHealth.Default,
-    Layer.succeed(GitHubIdentity, GitHubIdentity.make({ verified })),
+    CredentialHealth.layer,
+    Layer.succeed(GitHubIdentity, GitHubIdentity.of({ verified })),
   );
   return Effect.runPromise(
-    Effect.scoped(effect.pipe(Effect.provide(services), Effect.provide(TestContext.TestContext))),
+    Effect.scoped(effect.pipe(Effect.provide(services), Effect.provide(TestClock.layer()))),
   );
 };
 
@@ -223,7 +215,7 @@ describe('daemonTick', () => {
         yield* TestClock.adjust('61 seconds');
         // A plain fork, not `forkSleeping`: the tick has no sleep to reach, and a
         // tick that stalls on the probe must fail the assertions below, not the hold.
-        const tick = yield* Effect.fork(daemonTick);
+        const tick = yield* Effect.forkChild(daemonTick);
         yield* TestClock.adjust('1 second');
         yield* Fiber.interrupt(tick);
         return { counts: yield* queue.counts, diagnostics: yield* queue.diagnostics };
@@ -258,16 +250,16 @@ describe('supervisedMaintenanceLoop', () => {
   it.each([
     [
       'the ownership heartbeat fails',
-      (queue: WorkQueue) =>
-        WorkQueue.make({ ...queue, heartbeatDaemon: Effect.fail(ownershipLost) }),
+      (queue: typeof WorkQueue.Service) =>
+        WorkQueue.of({ ...queue, heartbeatDaemon: Effect.fail(ownershipLost) }),
       { reason: 'QueueError', operation: 'renew daemon ownership' },
     ],
     [
       // Both recovery calls, because wrapping either one in `Effect.ignore` left
       // every test green before these two cases existed.
       'a job reclaim fails',
-      (queue: WorkQueue) =>
-        WorkQueue.make({
+      (queue: typeof WorkQueue.Service) =>
+        WorkQueue.of({
           ...queue,
           recoverStale: () => Effect.fail(queueError('recover stale jobs', 'Reclaim failed')),
         }),
@@ -275,8 +267,8 @@ describe('supervisedMaintenanceLoop', () => {
     ],
     [
       'a delivery reclaim fails',
-      (queue: WorkQueue) =>
-        WorkQueue.make({
+      (queue: typeof WorkQueue.Service) =>
+        WorkQueue.of({
           ...queue,
           recoverStaleDeliveries: () =>
             Effect.fail(queueError('recover stale deliveries', 'Reclaim failed')),
@@ -287,8 +279,8 @@ describe('supervisedMaintenanceLoop', () => {
       // The gap this test file existed without: a throw inside `Effect.gen` is a
       // defect, so the error channel never carries it and the fiber dies unseen.
       'the tick dies of a defect',
-      (queue: WorkQueue) =>
-        WorkQueue.make({
+      (queue: typeof WorkQueue.Service) =>
+        WorkQueue.of({
           ...queue,
           heartbeatDaemon: Effect.sync(() => {
             throw new Error('database handle closed');

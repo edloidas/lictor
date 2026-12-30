@@ -1,10 +1,23 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { Config, Effect } from 'effect';
+import { Config, ConfigProvider, Context, Effect, Layer } from 'effect';
+
+const validate = <A>({
+  message,
+  validation,
+}: {
+  message: string;
+  validation: (value: A) => boolean;
+}) =>
+  Config.flatMap((value: A) =>
+    validation(value)
+      ? Config.succeed(value)
+      : Config.fail(new ConfigProvider.SourceError({ message })),
+  );
 
 const loginList = (name: string) =>
-  Config.string(name).pipe(
+  Config.String(name).pipe(
     Config.withDefault(''),
     Config.map((value) => [
       ...new Set(
@@ -75,7 +88,7 @@ const expandHome = (value: string): string => {
 };
 
 const statePath = (name: string, fallback: string) =>
-  Config.string(name).pipe(Config.withDefault(join(HOME, fallback)), Config.map(expandHome));
+  Config.String(name).pipe(Config.withDefault(join(HOME, fallback)), Config.map(expandHome));
 
 /**
  * Everything beside the database follows it, so relocating the database relocates
@@ -84,15 +97,15 @@ const statePath = (name: string, fallback: string) =>
 export const stateDirOf = (databasePath: string): string => dirname(resolve(databasePath));
 
 const positiveInteger = (name: string, fallback: number, maximum: number) =>
-  Config.integer(name).pipe(
+  Config.Int(name).pipe(
     Config.withDefault(fallback),
-    Config.validate({
+    validate({
       message: `${name} must be between 1 and ${maximum}`,
       validation: (value) => value >= 1 && value <= maximum,
     }),
   );
 
-export const sandboxSubjects = Config.string('LICTOR_SANDBOX_SUBJECTS').pipe(
+export const sandboxSubjects = Config.String('LICTOR_SANDBOX_SUBJECTS').pipe(
   Config.map((value) =>
     [
       ...new Set(
@@ -103,7 +116,7 @@ export const sandboxSubjects = Config.string('LICTOR_SANDBOX_SUBJECTS').pipe(
       ),
     ].sort(),
   ),
-  Config.validate({
+  validate({
     message: 'Expected comma-separated owner/repository#number entries',
     validation: (entries) =>
       entries.every(
@@ -116,10 +129,10 @@ export const sandboxSubjects = Config.string('LICTOR_SANDBOX_SUBJECTS').pipe(
 );
 
 const profilePath = (name: string) =>
-  Config.string(name).pipe(
+  Config.String(name).pipe(
     Config.withDefault(''),
     Config.map(expandHome),
-    Config.validate({
+    validate({
       message: 'Expected an absolute path',
       validation: (value) => !value || isAbsolute(value),
     }),
@@ -132,156 +145,167 @@ const profilePath = (name: string) =>
  * The token is `Redacted`, which keeps it out of logs and error traces even when
  * a service is printed whole.
  */
-export class LictorConfig extends Effect.Service<LictorConfig>()('LictorConfig', {
-  effect: Effect.gen(function* () {
-    const databasePath = yield* statePath('LICTOR_DATABASE_PATH', 'lictor.sqlite');
-    const workspace = yield* Config.literal(
-      'temporary',
-      'worktree',
-    )('LICTOR_WORKSPACE').pipe(Config.withDefault('temporary' as const));
-    const subjects = yield* sandboxSubjects;
-    const binary = yield* profilePath('LICTOR_CODEX_BINARY');
-    const source = yield* profilePath('LICTOR_CODEX_SOURCE');
-    const skills = yield* Config.string('LICTOR_CODEX_SKILLS').pipe(Config.withDefault(''));
-    const sandbox = yield* Config.literal(
-      'workspace-write',
-      'read-only',
-    )('LICTOR_CODEX_SANDBOX').pipe(Config.withDefault('workspace-write' as const));
-    const tools = yield* profilePath('LICTOR_CODEX_TOOLS');
-    return {
-      ...(workspace === 'worktree' ? { workspace } : {}),
-      ...(subjects._tag === 'Some' ? { sandboxSubjects: subjects.value } : {}),
-      ...(tools || sandbox === 'read-only' || binary || source || skills
-        ? { codexProfile: { binary, source, skills, sandbox, tools } }
-        : {}),
-      /**
-       * Personal access token for the account the daemon acts as.
-       *
-       * ! Deliberately not `GITHUB_TOKEN`: that name is exported by `gh`, GitHub
-       * ! Actions, and direnv, and `.env` cannot override an exported variable —
-       * ! a stray export would silently run the daemon as whoever owns it.
-       */
-      githubToken: yield* Config.redacted('LICTOR_GITHUB_TOKEN'),
-      /**
-       * Login the token is expected to belong to. Asserted against `GET /user`
-       * at startup, so a swapped or revoked token fails loudly instead of
-       * acting as the wrong account.
-       */
-      expectedLogin: yield* Config.string('LICTOR_GITHUB_LOGIN').pipe(
-        Config.map((login) => login.trim().toLowerCase()),
-        Config.validate({
-          message: 'LICTOR_GITHUB_LOGIN must not be empty',
-          validation: (login) => login.length > 0,
+const makeLictorConfig = Effect.gen(function* () {
+  const databasePath = yield* statePath('LICTOR_DATABASE_PATH', 'lictor.sqlite');
+  const workspace = yield* Config.Literals(['temporary', 'worktree'], 'LICTOR_WORKSPACE').pipe(
+    Config.withDefault('temporary' as const),
+  );
+  const subjects = yield* sandboxSubjects;
+  const binary = yield* profilePath('LICTOR_CODEX_BINARY');
+  const source = yield* profilePath('LICTOR_CODEX_SOURCE');
+  const skills = yield* Config.String('LICTOR_CODEX_SKILLS').pipe(Config.withDefault(''));
+  const sandbox = yield* Config.Literals(
+    ['workspace-write', 'read-only'],
+    'LICTOR_CODEX_SANDBOX',
+  ).pipe(Config.withDefault('workspace-write' as const));
+  const tools = yield* profilePath('LICTOR_CODEX_TOOLS');
+  return {
+    ...(workspace === 'worktree' ? { workspace } : {}),
+    ...(subjects._tag === 'Some' ? { sandboxSubjects: subjects.value } : {}),
+    ...(tools || sandbox === 'read-only' || binary || source || skills
+      ? { codexProfile: { binary, source, skills, sandbox, tools } }
+      : {}),
+    /**
+     * Personal access token for the account the daemon acts as.
+     *
+     * ! Deliberately not `GITHUB_TOKEN`: that name is exported by `gh`, GitHub
+     * ! Actions, and direnv, and `.env` cannot override an exported variable —
+     * ! a stray export would silently run the daemon as whoever owns it.
+     */
+    githubToken: yield* Config.Redacted('LICTOR_GITHUB_TOKEN'),
+    /**
+     * Login the token is expected to belong to. Asserted against `GET /user`
+     * at startup, so a swapped or revoked token fails loudly instead of
+     * acting as the wrong account.
+     */
+    expectedLogin: yield* Config.String('LICTOR_GITHUB_LOGIN').pipe(
+      Config.map((login) => login.trim().toLowerCase()),
+      validate({
+        message: 'LICTOR_GITHUB_LOGIN must not be empty',
+        validation: (login) => login.length > 0,
+      }),
+    ),
+    /** GitHub users whose activity may create work. Empty trusts nobody. */
+    trustedSenders: yield* loginList('GITHUB_TRUSTED_SENDERS'),
+    /**
+     * GitHub users whose repository invitations are accepted automatically.
+     * Empty accepts nothing; nobody is ever declined.
+     */
+    autoAcceptInviters: yield* loginList('LICTOR_AUTO_ACCEPT_INVITERS'),
+    /** Local SQLite file used for durable work. `stateDir` follows it. */
+    databasePath,
+    stateDir: stateDirOf(databasePath),
+    policyPath: yield* statePath('LICTOR_POLICY_PATH', 'policy.toml'),
+    controlSocketPath: yield* statePath('LICTOR_SOCKET_PATH', 'lictor.sock'),
+    /**
+     * Two bounds, deliberately one number: the largest delivery body the
+     * poller may store, and the largest request text a job records.
+     *
+     * ! Lowering this to bound the inbox also shortens what a job may be
+     * ! accepted on. A request over it is never shortened and run anyway: the
+     * ! job asks the thread to restate it, or is refused outright where no
+     * ! attempt remains to ask with. Set it below a length people actually
+     * ! write and ordinary work stops instead of proceeding.
+     */
+    deliveryMaxBytes: yield* positiveInteger(
+      'LICTOR_DELIVERY_MAX_BYTES',
+      1024 * 1024,
+      10 * 1024 * 1024,
+    ),
+    executor: yield* Config.Literals(['codex', 'disabled'], 'LICTOR_EXECUTOR').pipe(
+      Config.withDefault('codex' as const),
+    ),
+    ...({
+      autonomousTokens: yield* Config.Int('LICTOR_ROOT_TOKENS').pipe(
+        validate({
+          message: 'LICTOR_ROOT_TOKENS must be zero or at least 50000',
+          validation: (n) => Number.isSafeInteger(n) && (n === 0 || n >= 50000),
         }),
+        Config.withDefault(0),
       ),
-      /** GitHub users whose activity may create work. Empty trusts nobody. */
-      trustedSenders: yield* loginList('GITHUB_TRUSTED_SENDERS'),
-      /**
-       * GitHub users whose repository invitations are accepted automatically.
-       * Empty accepts nothing; nobody is ever declined.
-       */
-      autoAcceptInviters: yield* loginList('LICTOR_AUTO_ACCEPT_INVITERS'),
-      /** Local SQLite file used for durable work. `stateDir` follows it. */
-      databasePath,
-      stateDir: stateDirOf(databasePath),
-      policyPath: yield* statePath('LICTOR_POLICY_PATH', 'policy.toml'),
-      controlSocketPath: yield* statePath('LICTOR_SOCKET_PATH', 'lictor.sock'),
-      /**
-       * Two bounds, deliberately one number: the largest delivery body the
-       * poller may store, and the largest request text a job records.
-       *
-       * ! Lowering this to bound the inbox also shortens what a job may be
-       * ! accepted on. A request over it is never shortened and run anyway: the
-       * ! job asks the thread to restate it, or is refused outright where no
-       * ! attempt remains to ask with. Set it below a length people actually
-       * ! write and ordinary work stops instead of proceeding.
-       */
-      deliveryMaxBytes: yield* positiveInteger(
-        'LICTOR_DELIVERY_MAX_BYTES',
-        1024 * 1024,
-        10 * 1024 * 1024,
-      ),
-      executor: yield* Config.literal(
-        'codex',
-        'disabled',
-      )('LICTOR_EXECUTOR').pipe(Config.withDefault('codex' as const)),
-      ...({
-        autonomousTokens: yield* Config.integer('LICTOR_ROOT_TOKENS').pipe(
-          Config.validate({
-            message: 'LICTOR_ROOT_TOKENS must be zero or at least 50000',
-            validation: (n) => Number.isSafeInteger(n) && (n === 0 || n >= 50000),
-          }),
-          Config.withDefault(0),
-        ),
-      } as { autonomousTokens?: number }),
-      codexModel: yield* Config.string('LICTOR_CODEX_MODEL').pipe(
-        Config.withDefault('gpt-5.6-luna'),
-        Config.validate({
-          message: 'Expected a model name',
-          validation: (value) => !!value.trim() && !value.startsWith('-'),
-        }),
-      ),
-      /**
-       * Explicit `CODEX_HOME` for the executor. Empty falls back to a `codex`
-       * directory beside the database — see `src/executor/agent-executor.ts`.
-       */
-      codexHome: yield* profilePath('LICTOR_CODEX_HOME'),
-      agentWorkdir: yield* Config.string('LICTOR_AGENT_WORKDIR').pipe(
-        Config.withDefault(process.cwd()),
-      ),
-      executorTimeoutMs: yield* positiveInteger(
-        'LICTOR_EXECUTOR_TIMEOUT_MS',
-        30 * 60 * 1000,
-        24 * 60 * 60 * 1000,
-      ),
-      /**
-       * Diagnostic budget: how much of the agent's stderr is captured for
-       * classifying a failure. Not the result — that arrives in a file of its
-       * own and answers to `executorResultBytes`.
-       */
-      executorOutputBytes: yield* positiveInteger(
-        'LICTOR_EXECUTOR_OUTPUT_BYTES',
-        256 * 1024,
-        10 * 1024 * 1024,
-      ),
-      /**
-       * Largest agent result the executor will decode. Lowering it refuses
-       * results from runs whose side effects have already landed, and no
-       * refusal is retried — a lower ceiling loses finished work.
-       */
-      executorResultBytes: yield* positiveInteger(
-        'LICTOR_EXECUTOR_RESULT_BYTES',
-        256 * 1024,
-        10 * 1024 * 1024,
-      ),
-      /**
-       * Ceiling on every git operation, network or local — including the
-       * `checkout` that detaches onto a fetched ref, which materializes the
-       * working-tree delta and can exceed any short budget on a cold cache.
-       */
-      gitTimeoutMs: yield* positiveInteger('LICTOR_GIT_TIMEOUT_MS', 180_000, 60 * 60 * 1000),
-      workerPollMs: yield* positiveInteger('LICTOR_WORKER_POLL_MS', 1000, 60_000),
-      workerMaxAttempts: yield* positiveInteger('LICTOR_WORKER_MAX_ATTEMPTS', 3, 100),
-      workerRetryBaseMs: yield* positiveInteger(
-        'LICTOR_WORKER_RETRY_BASE_MS',
-        30_000,
-        24 * 60 * 60 * 1000,
-      ),
-      /**
-       * Floor for the gap between notification polls.
-       *
-       * ! Polling faster than GitHub's `X-Poll-Interval` says is what earns a
-       * ! secondary rate limit; this only stops an absent or implausibly small
-       * ! header from turning the loop into a spin.
-       */
-      notificationPollMs: yield* positiveInteger(
-        'LICTOR_NOTIFICATION_POLL_MS',
-        60_000,
-        60 * 60 * 1000,
-      ),
-    };
-  }),
-}) {}
+    } as { autonomousTokens?: number }),
+    codexModel: yield* Config.String('LICTOR_CODEX_MODEL').pipe(
+      Config.withDefault('gpt-5.6-luna'),
+      validate({
+        message: 'Expected a model name',
+        validation: (value) => !!value.trim() && !value.startsWith('-'),
+      }),
+    ),
+    /**
+     * Explicit `CODEX_HOME` for the executor. Empty falls back to a `codex`
+     * directory beside the database — see `src/executor/agent-executor.ts`.
+     */
+    codexHome: yield* profilePath('LICTOR_CODEX_HOME'),
+    agentWorkdir: yield* Config.String('LICTOR_AGENT_WORKDIR').pipe(
+      Config.withDefault(process.cwd()),
+    ),
+    executorTimeoutMs: yield* positiveInteger(
+      'LICTOR_EXECUTOR_TIMEOUT_MS',
+      30 * 60 * 1000,
+      24 * 60 * 60 * 1000,
+    ),
+    /**
+     * Diagnostic budget: how much of the agent's stderr is captured for
+     * classifying a failure. Not the result — that arrives in a file of its
+     * own and answers to `executorResultBytes`.
+     */
+    executorOutputBytes: yield* positiveInteger(
+      'LICTOR_EXECUTOR_OUTPUT_BYTES',
+      256 * 1024,
+      10 * 1024 * 1024,
+    ),
+    /**
+     * Largest agent result the executor will decode. Lowering it refuses
+     * results from runs whose side effects have already landed, and no
+     * refusal is retried — a lower ceiling loses finished work.
+     */
+    executorResultBytes: yield* positiveInteger(
+      'LICTOR_EXECUTOR_RESULT_BYTES',
+      256 * 1024,
+      10 * 1024 * 1024,
+    ),
+    /**
+     * Ceiling on every git operation, network or local — including the
+     * `checkout` that detaches onto a fetched ref, which materializes the
+     * working-tree delta and can exceed any short budget on a cold cache.
+     */
+    gitTimeoutMs: yield* positiveInteger('LICTOR_GIT_TIMEOUT_MS', 180_000, 60 * 60 * 1000),
+    workerPollMs: yield* positiveInteger('LICTOR_WORKER_POLL_MS', 1000, 60_000),
+    workerMaxAttempts: yield* positiveInteger('LICTOR_WORKER_MAX_ATTEMPTS', 3, 100),
+    workerRetryBaseMs: yield* positiveInteger(
+      'LICTOR_WORKER_RETRY_BASE_MS',
+      30_000,
+      24 * 60 * 60 * 1000,
+    ),
+    /**
+     * Floor for the gap between notification polls.
+     *
+     * ! Polling faster than GitHub's `X-Poll-Interval` says is what earns a
+     * ! secondary rate limit; this only stops an absent or implausibly small
+     * ! header from turning the loop into a spin.
+     */
+    notificationPollMs: yield* positiveInteger(
+      'LICTOR_NOTIFICATION_POLL_MS',
+      60_000,
+      60 * 60 * 1000,
+    ),
+  };
+});
+
+export class LictorConfig extends Context.Service<
+  LictorConfig,
+  Effect.Success<typeof makeLictorConfig>
+>()('LictorConfig') {
+  static fromEnv(env?: Record<string, string>) {
+    // ! Treating an empty sandbox scope as absent would enable every subject.
+    const provider = ConfigProvider.fromEnv({ env, preserveEmptyStrings: true });
+    return Layer.effect(LictorConfig, makeLictorConfig).pipe(
+      Layer.provide(ConfigProvider.layer(provider)),
+    );
+  }
+
+  static readonly layer = LictorConfig.fromEnv();
+}
 
 /** Port to bind. Read outside the service so the server layer can build with it. */
-export const port = Config.integer('PORT').pipe(Config.withDefault(3000));
+export const port = Config.Int('PORT').pipe(Config.withDefault(3000));

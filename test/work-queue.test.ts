@@ -3,17 +3,8 @@ import { describe, expect, it } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir, uptime } from 'node:os';
 import { join } from 'node:path';
-import {
-  Cause,
-  Clock,
-  Effect,
-  Layer,
-  Logger,
-  Option,
-  Redacted,
-  TestClock,
-  TestContext,
-} from 'effect';
+import { Cause, Clock, Effect, Layer, Logger, Option, Redacted } from 'effect';
+import { TestClock } from 'effect/testing';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import type { Grant } from '../src/github/grant.ts';
 import { processAlive } from '../src/process-liveness.ts';
@@ -32,14 +23,14 @@ import type { WorkItem } from '../src/work-item.ts';
  * what actually went wrong.
  */
 const wrappedMessage = (cause: Cause.Cause<unknown>): string => {
-  const failure = Cause.failureOption(cause);
+  const failure = Cause.findErrorOption(cause);
   if (Option.isNone(failure)) return '';
   const inner = (failure.value as { readonly cause?: unknown }).cause;
   return inner instanceof Error ? inner.message : String(inner ?? '');
 };
 
 const config = (databasePath: string) =>
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
     trustedSenders: ['edloidas'],
@@ -64,9 +55,7 @@ const config = (databasePath: string) =>
   });
 
 const queueLayer = (databasePath = ':memory:') =>
-  WorkQueue.DefaultWithoutDependencies.pipe(
-    Layer.provide(Layer.succeed(LictorConfig, config(databasePath))),
-  );
+  WorkQueue.layer.pipe(Layer.provide(Layer.succeed(LictorConfig, config(databasePath))));
 
 const run = <A, E>(effect: Effect.Effect<A, E, WorkQueue>) =>
   Effect.runPromise(Effect.scoped(Effect.provide(effect, queueLayer())));
@@ -286,7 +275,7 @@ describe('WorkQueue', () => {
         yield* queue.enqueue({ ...work('aged'), approvalRequired: true }, 10_000, 1);
         yield* TestClock.adjust('1 hour');
         return { claimed: yield* queue.claim, counts: yield* queue.counts };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
     );
     expect(result.claimed).toBeUndefined();
     expect(result.counts.pending).toBe(1);
@@ -306,7 +295,7 @@ describe('WorkQueue', () => {
         const now = yield* Clock.currentTimeMillis;
         const swept = yield* queue.maintenance(0, 0, now);
         return { swept, job: yield* queue.job(jobId) };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
     );
     expect(result.swept.expired).toBe(1);
     expect(result.job?.status).toBe('failed');
@@ -327,7 +316,7 @@ describe('WorkQueue', () => {
         const now = yield* Clock.currentTimeMillis;
         const swept = yield* queue.maintenance(0, 0, now);
         return { swept, job: yield* queue.job(jobId) };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
     );
     expect(result.swept.expired).toBe(0);
     expect(result.job?.status).toBe('pending');
@@ -358,7 +347,7 @@ describe('WorkQueue', () => {
         const swept = yield* queue.maintenance(0, 0, now);
         const claimed = yield* queue.claim;
         return { approved, claimed, now, swept };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
     );
     expect(result.approved).toBe(true);
     expect(result.swept.expired).toBe(0);
@@ -388,7 +377,7 @@ describe('WorkQueue', () => {
         const afterRetry = yield* queue.job(jobId);
         const approved = yield* queue.approve(jobId);
         return { expired: expired?.outcome, retried, afterRetry, approved };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
     );
     expect(result.expired).toBe('expired');
     expect(result.retried).toBe(true);
@@ -424,7 +413,7 @@ describe('WorkQueue', () => {
           60 * 60 * 1000,
         );
         return { swept, job: yield* queue.job(jobId) };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
     );
     expect(result.swept.expired).toBe(0);
     expect(result.job?.status).toBe('pending');
@@ -450,7 +439,7 @@ describe('WorkQueue', () => {
           60 * 60 * 1000,
         );
         return { before: before?.holdExpiresAt, swept, job: yield* queue.job(jobId) };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
     );
     expect(result.before).toBeUndefined();
     expect(result.swept.expired).toBe(1);
@@ -598,7 +587,7 @@ describe('WorkQueue', () => {
           approval: yield* queue.job(held.jobId),
           messages: yield* queue.outboxFor(jobId),
         };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
     );
 
     expect(result.lateAnswer).toBe(false);
@@ -834,7 +823,7 @@ describe('WorkQueue', () => {
           question: yield* queue.pendingQuestion('edloidas/lictor', 'issue', 17),
           job: yield* queue.job(jobId),
         };
-      }).pipe(Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(TestClock.layer())),
     );
 
     expect(result.job?.status).toBe('pending');
@@ -1253,7 +1242,7 @@ describe('WorkQueue', () => {
             return { exhausted, second, third };
           }).pipe(
             Effect.provide(
-              WorkQueue.DefaultWithoutDependencies.pipe(
+              WorkQueue.layer.pipe(
                 Layer.provide(
                   Layer.succeed(LictorConfig, { ...config(path), workerMaxAttempts: 1 }),
                 ),
@@ -1384,7 +1373,7 @@ describe('WorkQueue', () => {
         const now = yield* Clock.currentTimeMillis;
         yield* queue.recoverStale(now + 60_001);
         const current = yield* queue.claim;
-        const staleResult = yield* Effect.either(
+        const staleResult = yield* Effect.result(
           queue.complete(stale?.id ?? -1, stale?.attempts ?? -1, 'stale'),
         );
         yield* queue.complete(current?.id ?? -1, current?.attempts ?? -1, 'current');
@@ -1392,7 +1381,7 @@ describe('WorkQueue', () => {
       }),
     );
 
-    expect(result.staleResult._tag).toBe('Left');
+    expect(result.staleResult._tag).toBe('Failure');
     expect(result.counts.completed).toBe(1);
   });
 
@@ -1469,7 +1458,7 @@ describe('WorkQueue', () => {
           const pastCutoff = yield* countsAtBoot;
           const sweptAttempt = attemptStatus(side);
           return { onCutoff, heldAttempt, pastCutoff, sweptAttempt };
-        }).pipe(Effect.provide(TestContext.TestContext)),
+        }).pipe(Effect.provide(TestClock.layer())),
       );
 
       expect(result.onCutoff.running).toBe(1);
@@ -1677,12 +1666,11 @@ describe('WorkQueue', () => {
           }).pipe(
             Effect.provide(queueLayer(path)),
             Effect.provide(
-              Logger.replace(
-                Logger.defaultLogger,
+              Logger.layer([
                 Logger.make<unknown, void>(({ message }) => {
                   logged.push(String(message));
                 }),
-              ),
+              ]),
             ),
           ),
         ),
@@ -2292,11 +2280,11 @@ describe('WorkQueue', () => {
   });
 
   it('does not count children behind a parked question and retries pre-launch failures', async () => {
-    const layer = WorkQueue.DefaultWithoutDependencies.pipe(
+    const layer = WorkQueue.layer.pipe(
       Layer.provide(
         Layer.succeed(
           LictorConfig,
-          LictorConfig.make({ ...config(':memory:'), autonomousTokens: 100000 }),
+          LictorConfig.of({ ...config(':memory:'), autonomousTokens: 100000 }),
         ),
       ),
     );
@@ -2331,11 +2319,11 @@ describe('WorkQueue', () => {
     const dir = mkdtempSync(join(tmpdir(), 'follow-'));
     try {
       const layer = () =>
-        WorkQueue.DefaultWithoutDependencies.pipe(
+        WorkQueue.layer.pipe(
           Layer.provide(
             Layer.succeed(
               LictorConfig,
-              LictorConfig.make({ ...config(join(dir, 'db')), autonomousTokens: 100000 }),
+              LictorConfig.of({ ...config(join(dir, 'db')), autonomousTokens: 100000 }),
             ),
           ),
         );
@@ -2398,11 +2386,11 @@ describe('WorkQueue', () => {
     }
   });
   it('coalesces missed timestamps, ignores replay and times out without dispatch', async () => {
-    const layer = WorkQueue.DefaultWithoutDependencies.pipe(
+    const layer = WorkQueue.layer.pipe(
       Layer.provide(
         Layer.succeed(
           LictorConfig,
-          LictorConfig.make({ ...config(':memory:'), autonomousTokens: 100000 }),
+          LictorConfig.of({ ...config(':memory:'), autonomousTokens: 100000 }),
         ),
       ),
     );
@@ -2456,7 +2444,7 @@ describe('WorkQueue', () => {
         expect(yield* q.fireTask(reply, 200000)).toBe(false);
         yield* q.cancel(2);
         expect((yield* q.job(6))?.status).toBe('failed');
-      }).pipe(Effect.provide(layer), Effect.provide(TestContext.TestContext)),
+      }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer())),
     );
   });
   const grant = (fingerprint: string): Grant => ({
@@ -2881,14 +2869,13 @@ describe('WorkQueue', () => {
               return row.pid;
             });
             const exit = yield* Effect.exit(
-              Effect.scoped(Effect.provide(WorkQueue, queueLayer(path))).pipe(
+              Effect.scoped(Effect.provide(WorkQueue, Layer.fresh(queueLayer(path)))).pipe(
                 Effect.provide(
-                  Logger.replace(
-                    Logger.defaultLogger,
+                  Logger.layer([
                     Logger.make<unknown, void>(({ message }) => {
                       logged.push(String(message));
                     }),
-                  ),
+                  ]),
                 ),
               ),
             );
@@ -2960,12 +2947,11 @@ describe('WorkQueue', () => {
             }).pipe(Effect.provide(queueLayer(path))),
           ).pipe(
             Effect.provide(
-              Logger.replace(
-                Logger.defaultLogger,
+              Logger.layer([
                 Logger.make<unknown, void>(({ message }) => {
                   logged.push(String(message));
                 }),
-              ),
+              ]),
             ),
           ),
         ),
@@ -3126,18 +3112,17 @@ describe('WorkQueue', () => {
         const exit = yield* Effect.exit(
           Effect.scoped(Effect.provide(WorkQueue, queueLayer(path))).pipe(
             Effect.provide(
-              Logger.replace(
-                Logger.defaultLogger,
+              Logger.layer([
                 Logger.make<unknown, void>(({ message }) => {
                   logged.push(String(message));
                 }),
-              ),
+              ]),
             ),
           ),
         );
         return { tag: exit._tag, logged: logged.join('\n') };
       }).pipe(
-        Effect.provide(TestContext.TestContext),
+        Effect.provide(TestClock.layer()),
         Effect.ensuring(Effect.sync(() => rmSync(directory, { recursive: true, force: true }))),
       ),
     );
@@ -3475,12 +3460,11 @@ describe('WorkQueue', () => {
       await Effect.runPromise(
         Effect.scoped(Effect.provide(WorkQueue, queueLayer(path))).pipe(
           Effect.provide(
-            Logger.replace(
-              Logger.defaultLogger,
+            Logger.layer([
               Logger.make<unknown, void>(({ message }) => {
                 logged.push(String(message));
               }),
-            ),
+            ]),
           ),
         ),
       );
@@ -3544,7 +3528,7 @@ describe('WorkQueue', () => {
           return yield* queue.counts;
         }).pipe(
           Effect.provide(
-            WorkQueue.DefaultWithoutDependencies.pipe(
+            WorkQueue.layer.pipe(
               Layer.provide(
                 Layer.succeed(LictorConfig, { ...config(':memory:'), workerMaxAttempts: 1 }),
               ),
@@ -3843,7 +3827,7 @@ describe('WorkQueue', () => {
           yield* TestClock.adjust('31 seconds');
           const lapsed = yield* queue.recoverStaleOutbox(yield* Clock.currentTimeMillis);
           return { first, contended, held, lapsed, second: yield* queue.claimOutbox };
-        }).pipe(Effect.provide(TestContext.TestContext)),
+        }).pipe(Effect.provide(TestClock.layer())),
       );
 
       expect(result.first).toMatchObject({ outcome: 'rejected', status: 'sending', attempts: 1 });
@@ -3888,7 +3872,7 @@ describe('WorkQueue', () => {
           yield* TestClock.adjust('61 seconds');
           const recovered = yield* queue.recoverStaleOutbox(yield* Clock.currentTimeMillis);
           return { recovered, messages: yield* queue.outboxFor(jobId) };
-        }).pipe(Effect.provide(TestContext.TestContext)),
+        }).pipe(Effect.provide(TestClock.layer())),
       );
 
       expect(result.recovered).toBe(1);
@@ -3913,7 +3897,7 @@ describe('WorkQueue', () => {
             60 * 60 * 1000,
           );
           return { swept, messages: yield* queue.outboxFor(jobId) };
-        }).pipe(Effect.provide(TestContext.TestContext)),
+        }).pipe(Effect.provide(TestClock.layer())),
       );
 
       expect(result.swept.expired).toBe(1);
@@ -3965,7 +3949,7 @@ describe('WorkQueue', () => {
             job: yield* queue.job(jobId),
             messages: yield* queue.outboxFor(jobId),
           };
-        }).pipe(Effect.provide(TestContext.TestContext)),
+        }).pipe(Effect.provide(TestClock.layer())),
       );
 
       expect(result.recovered).toBe(1);
@@ -4138,7 +4122,7 @@ describe('WorkQueue', () => {
 });
 
 describe('WorkQueue operations', () => {
-  const sendComment = (queue: WorkQueue, jobId: number, attemptNumber: number) =>
+  const sendComment = (queue: typeof WorkQueue.Service, jobId: number, attemptNumber: number) =>
     queue.recordIntent({
       jobId,
       attemptNumber,
@@ -4354,14 +4338,14 @@ describe('WorkQueue artifacts', () => {
         const { jobId } = yield* queue.enqueue(work('stale-artifacts'));
         const claimed = yield* queue.claim;
         yield* queue.complete(jobId, claimed?.attempts ?? 1, '{}');
-        const recorded = yield* Effect.either(
+        const recorded = yield* Effect.result(
           queue.recordArtifacts(jobId, claimed?.attempts ?? 1, [report]),
         );
         return { recorded, artifacts: yield* queue.artifactsFor(jobId) };
       }),
     );
 
-    expect(result.recorded._tag).toBe('Left');
+    expect(result.recorded._tag).toBe('Failure');
     expect(result.artifacts).toEqual([]);
   });
 

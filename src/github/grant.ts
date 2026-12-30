@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { Schema } from 'effect';
+import { Effect, Schema } from 'effect';
 import type { Capabilities, RepositoryPolicy } from '../policy.ts';
 import type { WorkItem } from '../work-item.ts';
 
@@ -35,13 +35,7 @@ export type BrokerTool =
  * it can only ever be false.
  */
 export type ToolCapability =
-  | 'read'
-  | 'comment'
-  | 'issues'
-  | 'branches'
-  | 'pullRequests'
-  | 'review'
-  | 'merge';
+  'read' | 'comment' | 'issues' | 'branches' | 'pullRequests' | 'review' | 'merge';
 
 export const toolCapabilities: Readonly<Record<BrokerTool, ToolCapability>> = {
   get_issue: 'read',
@@ -184,7 +178,7 @@ const GrantCapabilitiesSchema = Schema.Struct({
   // ! Defaulted, never required: a grant minted before this field existed would
   // ! otherwise make the whole stored row unreadable, which the worker refuses
   // ! the job over rather than heals. Absent is what that mint authorized.
-  review: Schema.optionalWith(Schema.Boolean, { default: () => false }),
+  review: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   merge: Schema.Boolean,
   forcePush: Schema.Boolean,
   deleteBranches: Schema.Boolean,
@@ -196,11 +190,11 @@ type StoredGrant = Omit<Grant, 'capabilities'> & {
   };
 };
 
-export const GrantSchema: Schema.Schema<Grant, StoredGrant> = Schema.Struct({
+export const GrantSchema: Schema.Codec<Grant, StoredGrant> = Schema.Struct({
   version: Schema.Literal(1),
   repository: Schema.String,
   interactionId: Schema.String,
-  decision: Schema.Literal('automatic', 'approved'),
+  decision: Schema.Literals(['automatic', 'approved']),
   continuation: Schema.Boolean,
   mintedAt: Schema.Number,
   capabilities: GrantCapabilitiesSchema,
@@ -242,12 +236,12 @@ export type GrantNarrowing = {
   readonly maxDurationMs?: number;
 };
 
-export const GrantNarrowingSchema: Schema.Schema<GrantNarrowing> = Schema.Struct({
+export const GrantNarrowingSchema: Schema.Codec<GrantNarrowing> = Schema.Struct({
   grantFingerprint: Schema.String,
   policyFingerprint: Schema.String,
-  withheld: Schema.Array(Schema.Literal(...capabilityKeys)),
-  maxAttempts: Schema.optionalWith(Schema.Number, { exact: true }),
-  maxDurationMs: Schema.optionalWith(Schema.Number, { exact: true }),
+  withheld: Schema.Array(Schema.Literals(capabilityKeys)),
+  maxAttempts: Schema.optionalKey(Schema.Number),
+  maxDurationMs: Schema.optionalKey(Schema.Number),
 });
 
 /** Fixed key order, so the fingerprint is stable without a canonicalizer. */

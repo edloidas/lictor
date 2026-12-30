@@ -1,89 +1,86 @@
-import { Data, Effect, Schema } from 'effect';
+import { Context, Data, Effect, Layer, Schema } from 'effect';
 import { LictorConfig } from './config.ts';
 
 import { Guidance, Reactions } from './work-item.ts';
 
 const Routing = Schema.Struct({
-  mention: Schema.optional(Schema.Boolean),
-  assignment: Schema.optional(Schema.Boolean),
-  review: Schema.optional(Schema.Boolean),
-  reply: Schema.optional(Schema.Boolean),
-  guidance: Schema.optional(Guidance),
-  reactions: Schema.optional(Reactions),
+  mention: Schema.optionalKey(Schema.Boolean),
+  assignment: Schema.optionalKey(Schema.Boolean),
+  review: Schema.optionalKey(Schema.Boolean),
+  reply: Schema.optionalKey(Schema.Boolean),
+  guidance: Schema.optionalKey(Guidance),
+  reactions: Schema.optionalKey(Reactions),
 });
 export type Routing = typeof Routing.Type;
 const routingFields = {
-  routing: Schema.optional(Routing),
-  bySender: Schema.optional(
-    Schema.Record({
-      key: Schema.String.pipe(Schema.pattern(/^[a-z0-9_-]+(?:\[bot\])?$/)),
-      value: Routing,
-    }),
+  routing: Schema.optionalKey(Routing),
+  bySender: Schema.optionalKey(
+    Schema.Record(Schema.String.check(Schema.isPattern(/^[a-z0-9_-]+(?:\[bot\])?$/)), Routing),
   ),
 };
-const Execution = Schema.Literal('automatic', 'approval', 'denied');
-const Clone = Schema.Literal('allowed', 'denied');
+const Execution = Schema.Literals(['automatic', 'approval', 'denied']);
+const Clone = Schema.Literals(['allowed', 'denied']);
 const Capabilities = Schema.Struct({
-  read: Schema.optional(Schema.Boolean),
-  comment: Schema.optional(Schema.Boolean),
-  issues: Schema.optional(Schema.Boolean),
-  branches: Schema.optional(Schema.Boolean),
-  pullRequests: Schema.optional(Schema.Boolean),
-  review: Schema.optional(Schema.Boolean),
-  merge: Schema.optional(Schema.Boolean),
-  forcePush: Schema.optional(Schema.Boolean),
-  deleteBranches: Schema.optional(Schema.Boolean),
-  scripts: Schema.optional(Schema.Array(Schema.String)),
+  read: Schema.optionalKey(Schema.Boolean),
+  comment: Schema.optionalKey(Schema.Boolean),
+  issues: Schema.optionalKey(Schema.Boolean),
+  branches: Schema.optionalKey(Schema.Boolean),
+  pullRequests: Schema.optionalKey(Schema.Boolean),
+  review: Schema.optionalKey(Schema.Boolean),
+  merge: Schema.optionalKey(Schema.Boolean),
+  forcePush: Schema.optionalKey(Schema.Boolean),
+  deleteBranches: Schema.optionalKey(Schema.Boolean),
+  scripts: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 const Costs = Schema.Struct({
-  maxAttempts: Schema.optional(Schema.Number),
-  maxDurationMinutes: Schema.optional(Schema.Number),
+  maxAttempts: Schema.optionalKey(Schema.Number),
+  maxDurationMinutes: Schema.optionalKey(Schema.Number),
 });
 const RepositoryOverride = Schema.Struct({
   ...routingFields,
-  execution: Schema.optional(Execution),
-  clone: Schema.optional(Clone),
-  capabilities: Schema.optional(Capabilities),
-  costs: Schema.optional(Costs),
+  execution: Schema.optionalKey(Execution),
+  clone: Schema.optionalKey(Clone),
+  capabilities: Schema.optionalKey(Capabilities),
+  costs: Schema.optionalKey(Costs),
   /** Senders trusted for this repository alone, replacing every wider list. */
-  senders: Schema.optional(Schema.Array(Schema.String)),
+  senders: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 const PolicyDocument = Schema.Struct({
-  defaults: Schema.optional(
+  defaults: Schema.optionalKey(
     Schema.Struct({
       ...routingFields,
-      execution: Schema.optional(Execution),
-      clone: Schema.optional(Clone),
-      capabilities: Schema.optional(Capabilities),
+      execution: Schema.optionalKey(Execution),
+      clone: Schema.optionalKey(Clone),
+      capabilities: Schema.optionalKey(Capabilities),
       /** Replaces the environment list everywhere, owned repositories included. */
-      senders: Schema.optional(Schema.Array(Schema.String)),
+      senders: Schema.optionalKey(Schema.Array(Schema.String)),
     }),
   ),
-  repositories: Schema.optional(
+  repositories: Schema.optionalKey(
     Schema.Struct({
-      allow: Schema.optional(Schema.Array(Schema.String)),
-      deny: Schema.optional(Schema.Array(Schema.String)),
-      overrides: Schema.optional(Schema.Record({ key: Schema.String, value: RepositoryOverride })),
+      allow: Schema.optionalKey(Schema.Array(Schema.String)),
+      deny: Schema.optionalKey(Schema.Array(Schema.String)),
+      overrides: Schema.optionalKey(Schema.Record(Schema.String, RepositoryOverride)),
     }),
   ),
-  retention: Schema.optional(
+  retention: Schema.optionalKey(
     Schema.Struct({
-      historyDays: Schema.optional(Schema.Number),
-      completedDays: Schema.optional(Schema.Number),
-      failedDays: Schema.optional(Schema.Number),
+      historyDays: Schema.optionalKey(Schema.Number),
+      completedDays: Schema.optionalKey(Schema.Number),
+      failedDays: Schema.optionalKey(Schema.Number),
     }),
   ),
-  limits: Schema.optional(
+  limits: Schema.optionalKey(
     Schema.Struct({
-      maxQueueDepth: Schema.optional(Schema.Number),
-      maxJobAgeMinutes: Schema.optional(Schema.Number),
-      costs: Schema.optional(Costs),
+      maxQueueDepth: Schema.optionalKey(Schema.Number),
+      maxJobAgeMinutes: Schema.optionalKey(Schema.Number),
+      costs: Schema.optionalKey(Costs),
       /** How long a thread stays open to replies from trusted participants. */
-      livenessHours: Schema.optional(Schema.Number),
+      livenessHours: Schema.optionalKey(Schema.Number),
       /** How long a job waits for an operator's approval before expiring. */
-      approvalExpiryHours: Schema.optional(Schema.Number),
+      approvalExpiryHours: Schema.optionalKey(Schema.Number),
       /** How long a job waits for an answer to its question before expiring. */
-      answerExpiryHours: Schema.optional(Schema.Number),
+      answerExpiryHours: Schema.optionalKey(Schema.Number),
     }),
   ),
 });
@@ -258,7 +255,7 @@ export const policyRefusal = (gate: PolicyGate): PolicyRefusal | undefined => {
   return undefined;
 };
 
-const makePolicy = (
+const buildPolicy = (
   document: PolicyDocument,
   /** The environment list, applied as default to owned repositories only. */
   environmentSenders: readonly string[] = [],
@@ -398,10 +395,10 @@ export const parsePolicy = (
     try: () => Bun.TOML.parse(source),
     catch: (cause) => new PolicyError({ message: 'Could not parse policy TOML', cause }),
   }).pipe(
-    Effect.flatMap(Schema.decodeUnknown(PolicyDocument, { onExcessProperty: 'error' })),
+    Effect.flatMap(Schema.decodeUnknownEffect(PolicyDocument, { onExcessProperty: 'error' })),
     Effect.flatMap((document) =>
       Effect.try({
-        try: () => makePolicy(document, environmentSenders),
+        try: () => buildPolicy(document, environmentSenders),
         catch: (cause) =>
           cause instanceof PolicyError
             ? cause
@@ -415,15 +412,15 @@ export const parsePolicy = (
     ),
   );
 
-export class Policy extends Effect.Service<Policy>()('Policy', {
-  effect: Effect.gen(function* () {
-    const config = yield* LictorConfig;
-    const source = yield* Effect.tryPromise({
-      try: () => Bun.file(config.policyPath).text(),
-      catch: (cause) =>
-        new PolicyError({ message: `Could not read policy: ${config.policyPath}`, cause }),
-    });
-    return yield* parsePolicy(source, config.trustedSenders);
-  }),
-  dependencies: [LictorConfig.Default],
-}) {}
+const loadPolicy = Effect.gen(function* () {
+  const config = yield* LictorConfig;
+  const source = yield* Effect.tryPromise({
+    try: () => Bun.file(config.policyPath).text(),
+    catch: (cause) =>
+      new PolicyError({ message: `Could not read policy: ${config.policyPath}`, cause }),
+  });
+  return yield* parsePolicy(source, config.trustedSenders);
+});
+export class Policy extends Context.Service<Policy, Effect.Success<typeof loadPolicy>>()('Policy') {
+  static readonly layer = Layer.effect(Policy, loadPolicy);
+}

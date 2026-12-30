@@ -1,11 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import {
-  HttpClient,
-  HttpClientError,
-  HttpClientRequest,
-  HttpClientResponse,
-} from '@effect/platform';
-import { Effect, Exit, Fiber, Layer, Redacted, Ref } from 'effect';
+import { Cause, Effect, Exit, Fiber, Layer, Redacted, Ref } from 'effect';
+import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { CapabilityBroker } from '../src/github/capability-broker.ts';
 import { GitHubClient } from '../src/github/client.ts';
@@ -16,6 +11,8 @@ import { Policy, parsePolicy } from '../src/policy.ts';
 import { WorkQueue } from '../src/queue/work-queue.ts';
 import type { WorkItem } from '../src/work-item.ts';
 
+const failure = (exit: Exit.Exit<unknown, unknown>) =>
+  Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
 const work: WorkItem = {
   deliveryId: 'delivery-13',
   interactionId: 'interaction-13',
@@ -49,7 +46,7 @@ type AdvertisedTool = {
 
 const ConfigLive = Layer.succeed(
   LictorConfig,
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
     trustedSenders: [],
@@ -111,13 +108,15 @@ const run = <A, E>(
           const sent = readBody(request);
           const answer = typeof reply === 'function' ? reply(sent) : reply;
           return Ref.update(requests, (items) => [...items, request.url]).pipe(
-            Effect.zipRight(Ref.update(methods, (items) => [...items, request.method])),
-            Effect.zipRight(Ref.update(bodies, (items) => [...items, sent])),
-            Effect.zipRight(answer.hangs === true ? Effect.never : Effect.void),
-            Effect.zipRight(
+            Effect.andThen(Ref.update(methods, (items) => [...items, request.method])),
+            Effect.andThen(Ref.update(bodies, (items) => [...items, sent])),
+            Effect.andThen(answer.hangs === true ? Effect.never : Effect.void),
+            Effect.andThen(
               answer.transportFails === true
                 ? Effect.fail(
-                    new HttpClientError.RequestError({ request, reason: 'Transport', cause: 'no' }),
+                    new HttpClientError.HttpClientError({
+                      reason: new HttpClientError.TransportError({ request, cause: 'no' }),
+                    }),
                   )
                 : Effect.succeed(
                     HttpClientResponse.fromWeb(
@@ -142,7 +141,7 @@ const run = <A, E>(
         );
         const GitHubLive = Layer.succeed(
           GitHubClient,
-          GitHubClient.make({
+          GitHubClient.of({
             reconcileReaction: () => Effect.void,
             authenticated: Effect.succeed(scopedClient),
             addReaction: () => Effect.succeed(undefined),
@@ -151,25 +150,19 @@ const run = <A, E>(
         const PolicyLive = Layer.effect(
           Policy,
           parsePolicy(`${source}\n[repositories]\nallow = ["edloidas/lictor"]`).pipe(
-            Effect.map(Policy.make),
+            Effect.map(Policy.of),
           ),
         );
-        const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
+        const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
         const IdentityLive = Layer.succeed(
           GitHubIdentity,
-          GitHubIdentity.make({
+          GitHubIdentity.of({
             verified: Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }),
           }),
         );
-        const BrokerLive = CapabilityBroker.DefaultWithoutDependencies.pipe(
+        const BrokerLive = CapabilityBroker.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(
-              GitHubLive,
-              IdentityLive,
-              PolicyLive,
-              QueueLive,
-              CredentialHealth.Default,
-            ),
+            Layer.mergeAll(GitHubLive, IdentityLive, PolicyLive, QueueLive, CredentialHealth.layer),
           ),
         );
         const value = yield* effect.pipe(Effect.provide(Layer.merge(BrokerLive, QueueLive)));
@@ -564,7 +557,7 @@ describe('CapabilityBroker', () => {
       }),
       '[defaults.capabilities]\nread = true',
     );
-    expect(String(result.value)).toContain('CAPABILITY_JOB_INACTIVE');
+    expect(failure(result.value)).toMatchObject({ code: 'CAPABILITY_JOB_INACTIVE' });
     expect(result.requests).toHaveLength(0);
   });
 
@@ -589,7 +582,7 @@ describe('CapabilityBroker', () => {
       }),
       '[defaults.capabilities]\nread = true',
     );
-    expect(String(result.value)).toContain('CAPABILITY_ATTEMPT_STALE');
+    expect(failure(result.value)).toMatchObject({ code: 'CAPABILITY_ATTEMPT_STALE' });
     expect(result.requests).toHaveLength(0);
   });
 
@@ -692,7 +685,7 @@ describe('CapabilityBroker', () => {
       }),
       '[defaults.capabilities]\nread = true\ncomment = false',
     );
-    expect(String(result.value.exit)).toContain('CAPABILITY_DENIED');
+    expect(failure(result.value.exit)).toMatchObject({ code: 'CAPABILITY_DENIED' });
     expect(result.requests).toHaveLength(0);
     expect(result.value.audit[0]?.input).toContain('[REDACTED]');
   });
@@ -734,7 +727,7 @@ describe('CapabilityBroker', () => {
         });
         const enqueued = yield* queue.enqueue(work);
         const claimed = yield* queue.claim;
-        const exits = [] as string[];
+        const exits = [];
         for (const [name, input] of calls) {
           const exit = yield* Effect.exit(
             broker.callTool({
@@ -745,9 +738,7 @@ describe('CapabilityBroker', () => {
               input,
             }),
           );
-          exits.push(
-            `${name} ${JSON.stringify(input)}: ${Exit.isSuccess(exit) ? 'ok' : String(exit)}`,
-          );
+          exits.push(Exit.isSuccess(exit) ? `${name} ${JSON.stringify(input)}: ok` : failure(exit));
         }
         return { claimedId: claimed?.id, jobId: enqueued.jobId, exits };
       }),
@@ -757,8 +748,10 @@ describe('CapabilityBroker', () => {
     expect(result.value.claimedId).toBe(result.value.jobId);
     const [denied, allowed] = [result.value.exits.slice(0, 6), result.value.exits.slice(6)];
     for (const exit of denied) {
-      expect(exit).toContain('CAPABILITY_DENIED');
-      expect(exit).toContain('waits on an answer');
+      expect(exit).toMatchObject({
+        code: 'CAPABILITY_DENIED',
+        message: expect.stringContaining('waits on an answer'),
+      });
     }
     expect(allowed).toEqual([
       'update_issue {"number":13,"state":"closed"}: ok',
@@ -895,7 +888,7 @@ describe('CapabilityBroker', () => {
 
   it('leaves a mutation that got no answer unresolved', async () => {
     const result = await commentCall({ transportFails: true });
-    expect(String(result.value.exit)).toContain('CAPABILITY_FAILED');
+    expect(failure(result.value.exit)).toMatchObject({ code: 'CAPABILITY_FAILED' });
     expect(result.value.operations).toMatchObject([
       { state: 'unresolved', error: 'no answer from GitHub' },
     ]);
@@ -908,7 +901,7 @@ describe('CapabilityBroker', () => {
         const queue = yield* WorkQueue;
         const enqueued = yield* queue.enqueue(work);
         const claimed = yield* queue.claim;
-        const fiber = yield* Effect.fork(
+        const fiber = yield* Effect.forkChild(
           broker.callTool({
             jobId: enqueued.jobId,
             attemptNumber: claimed?.attempts ?? -1,
@@ -918,7 +911,7 @@ describe('CapabilityBroker', () => {
           }),
         );
         while ((yield* queue.operationsFor(enqueued.jobId)).length === 0) {
-          yield* Effect.yieldNow();
+          yield* Effect.yieldNow;
         }
         yield* Fiber.interrupt(fiber);
         return yield* queue.operationsFor(enqueued.jobId);
@@ -1012,7 +1005,7 @@ describe('CapabilityBroker', () => {
       }),
       '[defaults.capabilities]\nread = true\ncomment = true\nmerge = true',
     );
-    expect(String(result.value.exit)).toContain('CAPABILITY_DENIED');
+    expect(failure(result.value.exit)).toMatchObject({ code: 'CAPABILITY_DENIED' });
     expect(result.requests).toHaveLength(0);
   });
 
@@ -1046,7 +1039,7 @@ describe('CapabilityBroker', () => {
 
   it('refuses a forced branch move on a continuation whatever policy grants', async () => {
     const forced = await branchMove(true, true);
-    expect(String(forced.value)).toContain('CAPABILITY_DENIED');
+    expect(failure(forced.value)).toMatchObject({ code: 'CAPABILITY_DENIED' });
     expect(forced.requests).toHaveLength(0);
 
     const plain = await branchMove(false, true);
@@ -1221,7 +1214,7 @@ describe('CapabilityBroker', () => {
         { reply: ownedBy(owner) },
       );
 
-      expect(String(result.value.exit)).toContain('CAPABILITY_REPOSITORY_DENIED');
+      expect(failure(result.value.exit)).toMatchObject({ code: 'CAPABILITY_REPOSITORY_DENIED' });
       // The probe went out; the mutation did not.
       expect(result.bodies).toHaveLength(1);
       expect(result.bodies[0]).toContain('PullRequestReviewThread');
@@ -1235,22 +1228,22 @@ describe('CapabilityBroker', () => {
       { thread_id: 'PRRT_node' },
       { reply: { status: 401 } },
     );
-    expect(String(refused.value.exit)).toContain('CAPABILITY_CREDENTIAL_REJECTED');
+    expect(failure(refused.value.exit)).toMatchObject({ code: 'CAPABILITY_CREDENTIAL_REJECTED' });
 
     const throttled = await reviewCall(
       'resolve_review_thread',
       { thread_id: 'PRRT_node' },
       { reply: { status: 429, headers: { 'retry-after': '30' } } },
     );
-    expect(String(throttled.value.exit)).toContain('CAPABILITY_RATE_LIMITED');
-    expect(String(throttled.value.exit)).toContain('30');
+    expect(failure(throttled.value.exit)).toMatchObject({ code: 'CAPABILITY_RATE_LIMITED' });
+    expect(failure(throttled.value.exit)).toMatchObject({ retryAfterMs: 30000 });
 
     const unreachable = await reviewCall(
       'resolve_review_thread',
       { thread_id: 'PRRT_node' },
       { reply: { transportFails: true } },
     );
-    expect(String(unreachable.value.exit)).not.toContain('CAPABILITY_REPOSITORY_DENIED');
+    expect(failure(unreachable.value.exit)).toMatchObject({ code: 'CAPABILITY_FAILED' });
 
     // None of the three reached the mutation.
     for (const result of [refused, throttled, unreachable]) expect(result.bodies).toHaveLength(1);
@@ -1276,7 +1269,7 @@ describe('CapabilityBroker', () => {
   it('refuses a thread id that names nothing', async () => {
     const result = await reviewCall('resolve_review_thread', { thread_id: '' });
 
-    expect(String(result.value.exit)).toContain('CAPABILITY_INPUT_INVALID');
+    expect(failure(result.value.exit)).toMatchObject({ code: 'CAPABILITY_INPUT_INVALID' });
     expect(result.requests).toHaveLength(0);
   });
 
@@ -1295,7 +1288,7 @@ describe('CapabilityBroker', () => {
       },
     );
 
-    expect(String(result.value.exit)).toContain('CAPABILITY_GITHUB_FAILED');
+    expect(failure(result.value.exit)).toMatchObject({ code: 'CAPABILITY_GITHUB_FAILED' });
     expect(result.value.audit.at(-1)).toMatchObject({ outcome: 'CAPABILITY_GITHUB_FAILED' });
   });
 
@@ -1307,7 +1300,7 @@ describe('CapabilityBroker', () => {
       { reply: { body: { data: { repository: null }, errors: [{ message: 'nope' }] } } },
     );
 
-    expect(String(result.value.exit)).not.toContain('CAPABILITY');
+    expect(Exit.isSuccess(result.value.exit)).toBe(true);
   });
 
   it('withholds a verdict from a continuation while leaving COMMENT', async () => {
@@ -1316,7 +1309,7 @@ describe('CapabilityBroker', () => {
       { number: 13, event: 'APPROVE' },
       { continuation: true },
     );
-    expect(String(approved.value.exit)).toContain('CAPABILITY_DENIED');
+    expect(failure(approved.value.exit)).toMatchObject({ code: 'CAPABILITY_DENIED' });
     expect(approved.requests).toHaveLength(0);
 
     const commented = await reviewCall(
@@ -1334,7 +1327,7 @@ describe('CapabilityBroker', () => {
       { reply: { body: { user: { login: 'Adiutriel' } } } },
     );
 
-    expect(String(result.value.exit)).toContain('CAPABILITY_DENIED');
+    expect(failure(result.value.exit)).toMatchObject({ code: 'CAPABILITY_DENIED' });
     // The author probe ran; the review never did.
     expect(result.methods).toEqual(['GET']);
   });
@@ -1368,7 +1361,7 @@ describe('CapabilityBroker', () => {
     );
 
     expect(result.methods).toEqual(['GET', 'POST']);
-    expect(String(result.value.exit)).not.toContain('CAPABILITY_DENIED');
+    expect(failure(result.value.exit)).toMatchObject({ code: 'CAPABILITY_GITHUB_FAILED' });
   });
 
   it('hides the review tools where policy withholds the capability', async () => {
@@ -1415,7 +1408,7 @@ describe('CapabilityBroker', () => {
       }),
       '[defaults.capabilities]\nread = true',
     );
-    expect(String(result.value)).toContain('CAPABILITY_REPOSITORY_DENIED');
+    expect(failure(result.value)).toMatchObject({ code: 'CAPABILITY_REPOSITORY_DENIED' });
     expect(result.requests).toHaveLength(0);
   });
   // Harmless while every commit was visibly `lictor[bot]`; once commits carry a
@@ -1514,7 +1507,7 @@ describe('CapabilityBroker', () => {
       }),
       '[defaults.capabilities]\nread = true\nissues = false',
     );
-    expect(String(result.value)).toContain('CAPABILITY_DENIED');
+    expect(failure(result.value)).toMatchObject({ code: 'CAPABILITY_DENIED' });
     expect(result.requests).toHaveLength(0);
   });
 
@@ -1541,7 +1534,7 @@ describe('CapabilityBroker', () => {
       { status: 401 },
     );
 
-    expect(String(result.value)).toContain('CAPABILITY_CREDENTIAL_REJECTED');
+    expect(failure(result.value)).toMatchObject({ code: 'CAPABILITY_CREDENTIAL_REJECTED' });
   });
 
   it('turns a throttled response into a rate-limit code carrying the wait', async () => {

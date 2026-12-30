@@ -222,8 +222,7 @@ execution = "automatic"
 
   test('reports the path and expectation for a schema error', async () => {
     const exit = await Effect.runPromiseExit(parsePolicy('[defaults]\nexecution = "sometimes"'));
-    expect(String(exit)).toContain('[\\"defaults\\"]');
-    expect(String(exit)).toContain('[\\"execution\\"]');
+    expect(String(exit)).toContain('["defaults"]["execution"]');
     expect(String(exit)).toContain('automatic');
   });
 });

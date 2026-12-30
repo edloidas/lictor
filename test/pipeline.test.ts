@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'bun:test';
-import { HttpClient, HttpClientRequest, HttpClientResponse } from '@effect/platform';
 import { Effect, Layer, Logger, Redacted, Ref, Schedule } from 'effect';
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { DeliveryWorker } from '../src/delivery-worker.ts';
 import { AgentExecutor } from '../src/executor/agent-executor.ts';
 import { GitHubClient } from '../src/github/client.ts';
+import type { GitHubCredentialError } from '../src/github/credential.ts';
 import { CredentialHealth } from '../src/github/credential-health.ts';
 import { GitHubIdentity } from '../src/github/identity.ts';
 import { NotificationPoller } from '../src/notifications/poller.ts';
@@ -16,7 +17,7 @@ import { RepositoryWorkspace } from '../src/workspace/repository-workspace.ts';
 
 const ConfigLive = Layer.succeed(
   LictorConfig,
-  LictorConfig.make({
+  LictorConfig.of({
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
     trustedSenders: ['edloidas'],
@@ -135,11 +136,16 @@ describe('notification-to-agent pipeline', () => {
 
           const GitHubLive = Layer.succeed(
             GitHubClient,
-            GitHubClient.make({
+            GitHubClient.of({
               reconcileReaction: () => Effect.void,
               authenticated: Effect.succeed(
                 client.pipe(
-                  HttpClient.mapRequest(HttpClientRequest.prependUrl('https://api.github.test')),
+                  HttpClient.mapRequestEffect(
+                    (
+                      req,
+                    ): Effect.Effect<HttpClientRequest.HttpClientRequest, GitHubCredentialError> =>
+                      Effect.succeed(HttpClientRequest.prependUrl(req, 'https://api.github.test')),
+                  ),
                 ),
               ),
               addReaction: (repository, target) =>
@@ -149,16 +155,16 @@ describe('notification-to-agent pipeline', () => {
                 ]).pipe(Effect.as(undefined)),
             }),
           );
-          const QueueLive = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(ConfigLive));
+          const QueueLive = WorkQueue.layer.pipe(Layer.provide(ConfigLive));
           const IdentityLive = Layer.succeed(
             GitHubIdentity,
-            GitHubIdentity.make({
+            GitHubIdentity.of({
               verified: Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }),
             }),
           );
           const ExecutorLive = Layer.succeed(
             AgentExecutor,
-            AgentExecutor.make({
+            AgentExecutor.of({
               enabled: true,
               execute: () =>
                 Ref.update(executions, (count) => count + 1).pipe(
@@ -171,11 +177,11 @@ describe('notification-to-agent pipeline', () => {
             parsePolicy(
               '[defaults]\nexecution = "automatic"\n[repositories]\nallow = ["edloidas/lictor"]',
               ['edloidas'],
-            ).pipe(Effect.map(Policy.make)),
+            ).pipe(Effect.map(Policy.of)),
           );
           const WorkspaceLive = Layer.succeed(
             RepositoryWorkspace,
-            RepositoryWorkspace.make({
+            RepositoryWorkspace.of({
               acquire: () => Effect.succeed({ path: process.cwd() }),
               release: () => Effect.void,
               sweep: () => Effect.void,
@@ -190,13 +196,13 @@ describe('notification-to-agent pipeline', () => {
             PolicyLive,
             ExecutorLive,
             WorkspaceLive,
-            CredentialHealth.Default,
+            CredentialHealth.layer,
           );
           const Runtime = Layer.mergeAll(
             Services,
-            Worker.DefaultWithoutDependencies.pipe(Layer.provide(Services)),
-            DeliveryWorker.DefaultWithoutDependencies.pipe(Layer.provide(Services)),
-            NotificationPoller.DefaultWithoutDependencies.pipe(Layer.provide(Services)),
+            Worker.layer.pipe(Layer.provide(Services)),
+            DeliveryWorker.layer.pipe(Layer.provide(Services)),
+            NotificationPoller.layer.pipe(Layer.provide(Services)),
           );
 
           return yield* Effect.gen(function* () {
@@ -218,7 +224,7 @@ describe('notification-to-agent pipeline', () => {
                 () => new Error('work not completed yet'),
               ),
               Effect.retry(
-                Schedule.spaced('5 millis').pipe(Schedule.intersect(Schedule.recurs(200))),
+                Schedule.recurs(200).pipe(Schedule.addDelay(() => Effect.succeed('5 millis'))),
               ),
             );
 
@@ -230,7 +236,7 @@ describe('notification-to-agent pipeline', () => {
               calls: yield* Ref.get(calls),
               deliveryStatus: yield* queue.deliveryStatus(deliveryId),
             };
-          }).pipe(Effect.provide(Runtime), Effect.provide(Logger.remove(Logger.defaultLogger)));
+          }).pipe(Effect.provide(Runtime), Effect.provide(Logger.layer([])));
         }),
       ),
     );

@@ -18,7 +18,7 @@ export const daemonTick = Effect.gen(function* () {
 });
 
 export const maintenanceLoop = Effect.forever(
-  Effect.zipRight(Effect.sleep('10 seconds'), daemonTick),
+  Effect.andThen(Effect.sleep('10 seconds'), daemonTick),
 );
 
 export const supervisedMaintenanceLoop = (fatal: FatalAction) =>

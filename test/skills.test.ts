@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Effect, Either } from 'effect';
+import { Effect, Result } from 'effect';
 import {
   bundledSkillsDir,
   installSkills,
@@ -81,10 +81,10 @@ describe('installSkills', () => {
     const home = tempDir('lictor-codex-');
 
     const result = await Effect.runPromise(
-      Effect.either(installSkills(join(home, 'no-such-dir'), home)),
+      Effect.result(installSkills(join(home, 'no-such-dir'), home)),
     );
 
-    expect(Either.isLeft(result) && result.left._tag).toBe('SkillInstallError');
+    expect(Result.isFailure(result) && result.failure._tag).toBe('SkillInstallError');
   });
 });
 

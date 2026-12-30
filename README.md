@@ -7,7 +7,7 @@ A local GitHub automation daemon that gives Codex durable, policy-scoped work.
 <p align="center">
   <a href="https://github.com/edloidas/lictor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/edloidas/lictor/ci.yml?branch=master&label=CI" alt="CI status"></a>
   <a href="https://github.com/edloidas/lictor/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
-  <a href="https://bun.sh/"><img src="https://img.shields.io/badge/bun-%E2%89%A5%201.3.14-fbf0df" alt="Bun >= 1.3.14"></a>
+  <a href="https://bun.sh/"><img src="https://img.shields.io/badge/bun-%E2%89%A5%201.4.0-fbf0df" alt="Bun >= 1.4.0"></a>
 </p>
 
 Lictor polls the GitHub notifications API, commits each thread to SQLite before
@@ -26,7 +26,7 @@ GitHub notifications <- poll -- durable inbox -> qualify -> policy -> queue
 
 ## Requirements
 
-- Bun 1.3.14 or newer
+- Bun 1.4.0 or newer
 - a classic `repo`-scope personal access token for the account the daemon acts as
 - the Codex CLI, authenticated on the daemon machine
 

@@ -1,4 +1,4 @@
-import { Data, Effect } from 'effect';
+import { Context, Data, Effect, Layer } from 'effect';
 
 export type ProcessRequest = {
   readonly command: readonly string[];
@@ -153,71 +153,77 @@ const sweep = (child: Bun.Subprocess, signal: 'SIGTERM' | 'SIGKILL'): boolean =>
   }
 };
 
-export class ProcessRunner extends Effect.Service<ProcessRunner>()('ProcessRunner', {
-  effect: Effect.succeed({
-    run: (request: ProcessRequest) =>
-      Effect.acquireUseRelease(
-        Effect.try({
-          try: () =>
-            Bun.spawn([...request.command], {
-              cwd: request.cwd,
-              detached: true,
-              stdin: new Blob([request.input]),
-              stdout: 'pipe',
-              stderr: 'pipe',
-              ...(request.env === undefined ? {} : { env: request.env }),
-            }),
-          catch: (cause) => new ProcessError({ message: 'Could not start process', cause }),
-        }),
-        (child) =>
-          // Recorded here rather than in the acquire, so a record that fails
-          // still reaches the release that kills what it could not record.
-          Effect.zipRight(
-            request.register?.record(child.pid) ?? Effect.void,
-            Effect.all(
-              {
-                exitCode: Effect.tryPromise({
-                  try: () => child.exited,
-                  catch: (cause) => new ProcessError({ message: 'Process wait failed', cause }),
-                }),
-                // Drained, not read: no caller parses stdout any more, but an
-                // unread pipe fills and blocks the child until the timeout.
-                stdout: capture(child.stdout, request.outputLimitBytes, 'head'),
-                stderr: capture(child.stderr, request.outputLimitBytes, request.stderrRetention),
-              },
-              { concurrency: 'unbounded' },
-            ).pipe(
-              Effect.timeoutFail({
-                duration: request.timeoutMs,
-                onTimeout: () =>
-                  new ProcessError({ message: `Process timed out after ${request.timeoutMs}ms` }),
+const makeProcessRunner = Effect.succeed({
+  run: (request: ProcessRequest) =>
+    Effect.acquireUseRelease(
+      Effect.try({
+        try: () =>
+          Bun.spawn([...request.command], {
+            cwd: request.cwd,
+            detached: true,
+            stdin: new Blob([request.input]),
+            stdout: 'pipe',
+            stderr: 'pipe',
+            ...(request.env === undefined ? {} : { env: request.env }),
+          }),
+        catch: (cause) => new ProcessError({ message: 'Could not start process', cause }),
+      }),
+      (child) =>
+        // Recorded here rather than in the acquire, so a record that fails
+        // still reaches the release that kills what it could not record.
+        Effect.andThen(
+          request.register?.record(child.pid) ?? Effect.void,
+          Effect.all(
+            {
+              exitCode: Effect.tryPromise({
+                try: () => child.exited,
+                catch: (cause) => new ProcessError({ message: 'Process wait failed', cause }),
               }),
-              Effect.map(({ exitCode, stdout, stderr }) => ({
-                exitCode,
-                stdout: stdout.text,
-                stderr: stderr.text,
-                stdoutTruncated: stdout.truncated,
-                stderrTruncated: stderr.truncated,
-              })),
-            ),
+              // Drained, not read: no caller parses stdout any more, but an
+              // unread pipe fills and blocks the child until the timeout.
+              stdout: capture(child.stdout, request.outputLimitBytes, 'head'),
+              stderr: capture(child.stderr, request.outputLimitBytes, request.stderrRetention),
+            },
+            { concurrency: 'unbounded' },
+          ).pipe(
+            Effect.timeoutOrElse({
+              duration: request.timeoutMs,
+              orElse: () =>
+                Effect.fail(
+                  new ProcessError({ message: `Process timed out after ${request.timeoutMs}ms` }),
+                ),
+            }),
+            Effect.map(({ exitCode, stdout, stderr }) => ({
+              exitCode,
+              stdout: stdout.text,
+              stderr: stderr.text,
+              stdoutTruncated: stdout.truncated,
+              stderrTruncated: stderr.truncated,
+            })),
           ),
-        (child) =>
-          // ! Swept whether the child exited or survived, and forgotten only
-          // ! after. A process group outlives its leader, so a descendant runs
-          // ! on while `exitCode` reports success and this row is the last
-          // ! durable way to reach it; a release that dies between the two then
-          // ! leaves a stale row rather than an agent nothing can find. An empty
-          // ! group is `ESRCH`, so an ordinary run pays one syscall and no grace.
-          Effect.zipRight(
-            Effect.suspend(() =>
-              sweep(child, 'SIGTERM')
-                ? Effect.sleep('2 seconds').pipe(
-                    Effect.zipRight(Effect.sync(() => sweep(child, 'SIGKILL'))),
-                  )
-                : Effect.void,
-            ),
-            request.register?.forget(child.pid) ?? Effect.void,
+        ),
+      (child) =>
+        // ! Swept whether the child exited or survived, and forgotten only
+        // ! after. A process group outlives its leader, so a descendant runs
+        // ! on while `exitCode` reports success and this row is the last
+        // ! durable way to reach it; a release that dies between the two then
+        // ! leaves a stale row rather than an agent nothing can find. An empty
+        // ! group is `ESRCH`, so an ordinary run pays one syscall and no grace.
+        Effect.andThen(
+          Effect.suspend(() =>
+            sweep(child, 'SIGTERM')
+              ? Effect.sleep('2 seconds').pipe(
+                  Effect.andThen(Effect.sync(() => sweep(child, 'SIGKILL'))),
+                )
+              : Effect.void,
           ),
-      ),
-  }),
-}) {}
+          request.register?.forget(child.pid) ?? Effect.void,
+        ),
+    ),
+});
+export class ProcessRunner extends Context.Service<
+  ProcessRunner,
+  Effect.Success<typeof makeProcessRunner>
+>()('ProcessRunner') {
+  static readonly layer = Layer.effect(ProcessRunner, makeProcessRunner);
+}

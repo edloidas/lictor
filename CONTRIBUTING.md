@@ -41,16 +41,16 @@ Match the surrounding code. Style, naming, and type conventions are enforced by
 `biome check` rather than written down. What cannot be linted lives in
 [CLAUDE.md](CLAUDE.md); the constraints worth repeating here:
 
-- **Effect all the way down.** Services are `Effect.Service` classes, config is
+- **Effect all the way down.** Services are `Context.Service` classes, config is
   `Effect.Config`, payloads decode through `Effect.Schema`. A bare `async`
   function in `src/` drops the error channel on the floor.
-- **A throw inside `Effect.gen` is a defect, not a failure.** `catchAll` never
+- **A throw inside `Effect.gen` is a defect, not a failure.** `Effect.catch` never
   sees it, so the delivery worker's recovery branches are all bypassed and the
   loop dies. Wrap anything that throws — `JSON.parse` above all — in `Effect.try`.
 - **Mark a notification thread read only after its row is committed.** Until the
   mark lands, GitHub still owns the item; mark first and it is gone for good.
-- **Enrichment failures are `NotificationError`, never `ParseError`.** The
-  delivery worker treats `ParseError` as permanent, and a GitHub 502 during
+- **Enrichment failures are `NotificationError`, never `SchemaError`.** The
+  delivery worker treats `SchemaError` as permanent, and a GitHub 502 during
   qualification is a property of the moment, not of the delivery.
 - **Secrets stay `Redacted`** until the moment they are used.
 
@@ -60,14 +60,11 @@ Bun's test runner, suites in `test/`. Two rules:
 
 - **No network.** Every suite that touches GitHub stubs `HttpClient`. The full
   suite runs offline and finishes in under a second.
-- **Provide `Service.DefaultWithoutDependencies`, not `Service.Default`.**
-  `Default` bakes in `FetchHttpClient.layer`, and a baked-in layer wins over one
-  provided from outside — a suite using `Default` silently calls the real
-  api.github.com and passes or fails on GitHub's mood.
+- **Use bare `Service.layer` in tests.** Provide a stub HTTP client. Only
+  `src/main.ts` may wire `FetchHttpClient.layer`.
 
-`test/server.test.ts` runs the whole server on an ephemeral port via
-`BunHttpServer.layerTest`, with config from a `ConfigProvider.fromMap` so the
-suite never depends on a `.env` being present. New routes belong there.
+`test/server.test.ts` runs the health route on an ephemeral port via
+`BunHttpServer.layerTest` without loading credentials or starting the daemon.
 
 ## Commits and pull requests
 
