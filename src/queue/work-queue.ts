@@ -23,7 +23,9 @@ import {
   type WorkItem,
   WorkItemSchema,
 } from '../work-item.ts';
+import { installTasks, reserve, submit, tokens } from './autonomy.ts';
 import { expire, type HistoryFilter, historySchema, remember, search } from './history.ts';
+import { dueTasks, fire } from './waits.ts';
 
 const WORKER_LEASE_MS = 60_000;
 const DAEMON_LEASE_MS = 30_000;
@@ -190,7 +192,8 @@ const UNHELD_JOBS_WHERE = `(
  * ! park within `limits.answerExpiryHours`, held rows by
  * ! `limits.approvalExpiryHours` against the rate that arms them.
  */
-const COUNTED_JOBS_WHERE = `status IN ('pending', 'retry', 'interrupted', 'running')
+const COUNTED_JOBS_WHERE = `NOT EXISTS(SELECT 1 FROM task_tree t JOIN jobs p ON p.id=t.parent WHERE t.job=jobs.id AND p.status IN ('pending','retry','running','interrupted')) AND status IN ('pending', 'retry', 'interrupted', 'running')
+ AND NOT EXISTS(SELECT 1 FROM task_wait w WHERE w.job=jobs.id AND state='waiting')
                  AND question_id IS NULL AND ${UNHELD_JOBS_WHERE}`;
 
 /**
@@ -907,6 +910,7 @@ const openDatabase = (path: string) =>
           .get()
       )
         database.exec('ALTER TABLE thread_liveness ADD COLUMN origin TEXT');
+      installTasks(database);
       if (path !== ':memory:') {
         chmodSync(path, 0o600);
         for (const suffix of ['-wal', '-shm']) {
@@ -1319,6 +1323,7 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
     const strandedJobs = "status = 'running' AND (lease_expires_at < ? OR worker_id = ?)";
     const startupRecovered = yield* attempt('recover startup jobs', () =>
       database.transaction(() => {
+        database.run("UPDATE task_wait SET next_probe=0 WHERE state='waiting' AND next_probe>0");
         database
           .query(
             `UPDATE attempts SET status = 'interrupted', finished_at = ?, error = 'process restarted'
@@ -1980,11 +1985,14 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
                FROM jobs
                WHERE status IN ('pending', 'retry', 'interrupted') AND available_at <= ?
                  AND question_id IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM task_wait w WHERE w.job=jobs.id AND state='waiting')
+                 AND NOT EXISTS (SELECT 1 FROM task_tree t JOIN jobs p ON p.id=t.parent WHERE t.job=jobs.id AND p.status IN ('pending','retry','running','interrupted') AND t.expires>?)
+                 AND NOT EXISTS (SELECT 1 FROM task_tree t JOIN task_tree sibling ON sibling.root=t.root JOIN jobs active ON active.id=sibling.job WHERE t.job=jobs.id AND active.status='running')
                  AND ${UNHELD_JOBS_WHERE}
                ORDER BY available_at, id
                LIMIT 1`,
                   )
-                  .get(now) as JobRow | null;
+                  .get(now, now) as JobRow | null;
                 if (row === null) return undefined;
 
                 const attemptNumber = row.attempts + 1;
@@ -2037,6 +2045,25 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
                   held.push(row.id);
                   continue;
                 }
+                const follow = decoded.work.followUp;
+                const prior = follow
+                  ? database
+                      .query<{ output: string }, [number]>(
+                        "SELECT a.output FROM attempts a JOIN jobs p ON p.id=a.job_id AND p.attempts=a.number WHERE p.id=? AND p.outcome='completed' AND a.status='completed'",
+                      )
+                      .get(follow.parent)
+                  : null;
+                if (
+                  (follow && !prior?.output) ||
+                  !reserve(database, row.id, attemptNumber, now, config.autonomousTokens ?? 0)
+                ) {
+                  insertOutboxFromJobs('failed', 'id = ?', [row.id], now);
+                  database.run(
+                    "UPDATE jobs SET status='dead_letter', outcome='failed',failed_at=?, updated_at=?,last_error='root budget unavailable or expired' WHERE id=?",
+                    [now, now, row.id],
+                  );
+                  continue;
+                }
                 database
                   .query(
                     `UPDATE jobs
@@ -2054,6 +2081,14 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
 
                 return {
                   ...decoded,
+                  ...(follow && prior
+                    ? {
+                        work: {
+                          ...decoded.work,
+                          followUp: { ...follow, parentResult: bounded(prior.output, 4096) },
+                        },
+                      }
+                    : {}),
                   workerId,
                   leaseExpiresAt: now + WORKER_LEASE_MS,
                 };
@@ -2228,6 +2263,10 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
         const status: JobStatus = retryAt === undefined ? 'failed' : 'retry';
         yield* attempt('fail', () =>
           database.transaction(() => {
+            database.run(
+              'UPDATE token_usage SET tokens=0 WHERE job=? AND attempt=? AND launched=0 AND tokens IS NULL',
+              [jobId, attemptNumber],
+            );
             const result = database
               .query(
                 `UPDATE jobs
@@ -2678,6 +2717,10 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
         const failed = database
           .query("DELETE FROM jobs WHERE status IN ('failed', 'dead_letter') AND failed_at < ?")
           .run(failedBefore).changes;
+        database.run(`DELETE FROM task_wait WHERE job NOT IN (SELECT id FROM jobs);
+          DELETE FROM task_tree WHERE root NOT IN (SELECT root FROM task_tree JOIN jobs ON job=id);
+          DELETE FROM token_usage WHERE root NOT IN (SELECT root FROM task_tree);
+          DELETE FROM root_budget WHERE root NOT IN (SELECT root FROM task_tree);`);
         database
           .query(
             `DELETE FROM deliveries WHERE
@@ -3294,6 +3337,13 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
             }
             if (action === 'retry') {
               if (row.status !== 'failed' && row.status !== 'dead_letter') return false;
+              if (
+                database
+                  .query("SELECT 1 FROM task_wait WHERE job=? AND state IN ('cancelled','expired')")
+                  .get(id)
+              )
+                return false;
+              database.run('UPDATE task_tree SET cancelled=0 WHERE job=?', [id]);
               // The retried job writes its own outcome. A message describing the
               // one it replaces must not post after it.
               database
@@ -3329,18 +3379,37 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
               if (retried) releaseOperations(id, now);
               return retried;
             }
-            if (!['pending', 'retry', 'interrupted', 'running'].includes(row.status)) return false;
-            // The thread saw the eyes reaction and would otherwise never hear
-            // again. A `running` job is the sharper case: the agent may already
-            // have pushed a branch, and its own terminal write loses the fence.
-            insertOutboxFromJobs('canceled', 'id = ?', [id], now);
-            database
-              .query(
-                `UPDATE attempts SET status = 'interrupted', finished_at = ?, error = 'canceled by operator'
-               WHERE job_id = ? AND status = 'running'`,
+            database.run(
+              "UPDATE task_wait SET state='cancelled' WHERE series=(SELECT series FROM task_wait WHERE job=?) AND state='waiting'",
+              [id],
+            );
+            database.run(
+              "UPDATE task_tree SET cancelled=1 WHERE job IN (SELECT job FROM task_wait WHERE state='cancelled')",
+            );
+            database.run(
+              'WITH RECURSIVE subtree(id) AS (SELECT ? UNION SELECT job FROM task_tree JOIN subtree ON parent=subtree.id) UPDATE task_tree SET cancelled=1 WHERE job IN subtree AND cancelled=0',
+              [id],
+            );
+            const targets = database
+              .query<{ id: number }, [number, number]>(
+                "SELECT id FROM jobs WHERE (id=? OR id IN (SELECT job FROM task_tree WHERE cancelled=1 AND root=(SELECT root FROM task_tree WHERE job=?))) AND status IN ('pending','retry','interrupted','running')",
               )
-              .run(now, id);
-            return (
+              .all(id, id);
+            for (const { id } of targets) {
+              database.run(
+                "UPDATE task_wait SET state='cancelled' WHERE job=? AND state='waiting'",
+                [id],
+              );
+              // The thread saw the eyes reaction and would otherwise never hear
+              // again. A `running` job is the sharper case: the agent may already
+              // have pushed a branch, and its own terminal write loses the fence.
+              insertOutboxFromJobs('canceled', 'id = ?', [id], now);
+              database
+                .query(
+                  `UPDATE attempts SET status = 'interrupted', finished_at = ?, error = 'canceled by operator'
+               WHERE job_id = ? AND status = 'running'`,
+                )
+                .run(now, id);
               database
                 .query(
                   `UPDATE jobs SET status = 'failed', outcome = 'canceled', failed_at = ?,
@@ -3348,8 +3417,9 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
                  question_id = NULL, question_answerers = NULL, question_asked_at = NULL,
                  last_error = 'canceled by operator', updated_at = ? WHERE id = ?`,
                 )
-                .run(now, now, id).changes === 1
-            );
+                .run(now, now, id);
+            }
+            return targets.length > 0;
           })(),
         );
       });
@@ -3427,7 +3497,39 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       });
 
     return {
+      recordUsage: (id: number, n: number, stdout: string) =>
+        attempt('record usage', () =>
+          database.run(
+            'UPDATE token_usage SET tokens=? WHERE job=? AND attempt=? AND tokens IS NULL',
+            [tokens(stdout), id, n],
+          ),
+        ),
       receiveDelivery,
+      markLaunch: (id: number, n: number) =>
+        attempt('mark launch', () => {
+          if (
+            database.run(
+              'UPDATE token_usage SET launched=1 WHERE job=? AND attempt=? AND launched=0 AND tokens IS NULL',
+              [id, n],
+            ).changes !== 1
+          )
+            throw new Error('Missing launch reservation');
+        }),
+      autonomy: !!config.autonomousTokens,
+      dueTasks: (now: number) =>
+        attempt('due tasks', () => database.transaction(() => dueTasks(database, now)).immediate()),
+      fireTask: (row: ReturnType<typeof dueTasks>[number], now: number) =>
+        attempt('match task', () =>
+          database.transaction(() => fire(database, row, now)).immediate(),
+        ),
+      followUp: (id: number, n: number, owner: string, grant: Grant, input: unknown) =>
+        Effect.flatMap(Clock.currentTimeMillis, (now) =>
+          attempt('follow up', () =>
+            database
+              .transaction(() => submit(database, id, n, owner, grant, input, now))
+              .immediate(),
+          ),
+        ),
       claimDelivery,
       finishDelivery,
       retryDelivery,

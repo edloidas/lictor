@@ -18,6 +18,7 @@ import { NotificationPoller } from './notifications/poller.ts';
 import { OutboxWorker } from './outbox-worker.ts';
 import { Policy } from './policy.ts';
 import { WorkQueue } from './queue/work-queue.ts';
+import { scheduler } from './scheduler.ts';
 import { Server } from './server.ts';
 import { supervisor } from './supervision.ts';
 import { Worker } from './worker.ts';
@@ -195,6 +196,7 @@ const Application = Layer.merge(
               // ! Doing that before `GET /user` agrees on the credential can
               // ! silently empty the wrong account's inbox.
               Effect.forkScoped(supervised('notification poller', 'never', poller.run)),
+              Effect.forkScoped(supervised('task scheduler', 'never', scheduler)),
             ]),
           ),
           // Supervised like the loops: a credential that can never work is not

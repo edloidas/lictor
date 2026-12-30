@@ -107,14 +107,20 @@ export class Worker extends Effect.Service<Worker>()('Worker', {
 
       const live = mintGrant(repositoryPolicy, job.work, policyTime);
       const grant = job.grant === undefined ? live : intersectGrant(job.grant, live);
-      const refusal = policyRefusal({
-        repository: { ...repositoryPolicy, maxAttempts: grant.maxAttempts },
-        attempts: job.attemptsSpent,
-        readyAt: job.readyAt,
-        approvalRequired: job.work.approvalRequired,
-        maxJobAgeMs: policy.maxJobAgeMs,
-        now: policyTime,
-      });
+      const refusal =
+        job.work.followUp &&
+        (!job.grant ||
+          repositoryPolicy.execution !== 'automatic' ||
+          !repositoryPolicy.trustedSenders.includes(job.work.sender.toLowerCase()))
+          ? 'follow-up no longer authorized'
+          : policyRefusal({
+              repository: { ...repositoryPolicy, maxAttempts: grant.maxAttempts },
+              attempts: job.attemptsSpent,
+              readyAt: job.readyAt,
+              approvalRequired: job.work.approvalRequired,
+              maxJobAgeMs: policy.maxJobAgeMs,
+              now: policyTime,
+            });
       if (refusal !== undefined) {
         yield* queue.fail(job.id, job.attempts, refusal, undefined, 'failed', {
           repository: job.work.repository,

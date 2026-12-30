@@ -96,6 +96,13 @@ export type WorkItem = {
       }
     | 'missing'
     | 'expired';
+  readonly followUp?: {
+    readonly parent: number;
+    readonly purpose: string;
+    readonly contextRefs?: readonly string[];
+    readonly parentResult?: string;
+    readonly key: string;
+  };
   readonly deliveryId: string;
   readonly interactionId: string;
   readonly repository: string;
@@ -168,6 +175,15 @@ export const WorkItemSchema: Schema.Schema<WorkItem> = Schema.Struct({
         jobId: Schema.Number,
       }),
     ),
+    { exact: true },
+  ),
+  followUp: Schema.optionalWith(
+    Schema.Struct({
+      parent: Schema.Number,
+      purpose: Schema.String,
+      contextRefs: Schema.optionalWith(Schema.Array(Schema.String), { exact: true }),
+      key: Schema.String,
+    }),
     { exact: true },
   ),
   deliveryId: Schema.String,
