@@ -19,6 +19,7 @@ test('root reservations survive schema reopen and consume the final allowance on
   ]);
   db.run('UPDATE token_usage SET tokens=1 WHERE job=2');
   expect(reserve(db, 1, 2, 3, 10)).toBe(false);
+  expect(reserve(db, 1, 2, 3, 1000)).toBe(false);
   expect(reserve(db, 3, 1, 100, 100)).toBe(false);
   expect(reserve(db, 4, 2, 1, 10)).toBe(false);
 });

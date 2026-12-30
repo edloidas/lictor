@@ -25,6 +25,7 @@ import {
 } from '../work-item.ts';
 import { expire, type HistoryFilter, historySchema, remember, search } from './history.ts';
 import { installTasks, reserve, submit, tokens } from './autonomy.ts';
+import { dueTasks, fire } from './waits.ts';
 
 const WORKER_LEASE_MS = 60_000;
 const DAEMON_LEASE_MS = 30_000;
@@ -192,6 +193,7 @@ const UNHELD_JOBS_WHERE = `(
  * ! `limits.approvalExpiryHours` against the rate that arms them.
  */
 const COUNTED_JOBS_WHERE = `status IN ('pending', 'retry', 'interrupted', 'running')
+ AND NOT EXISTS(SELECT 1 FROM task_wait w WHERE w.job=jobs.id AND state='waiting')
                  AND question_id IS NULL AND ${UNHELD_JOBS_WHERE}`;
 
 /**
@@ -1965,6 +1967,7 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
                FROM jobs
                WHERE status IN ('pending', 'retry', 'interrupted') AND available_at <= ?
                  AND question_id IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM task_wait w WHERE w.job=jobs.id AND state='waiting')
                  AND NOT EXISTS (SELECT 1 FROM task_tree t JOIN jobs p ON p.id=t.parent WHERE t.job=jobs.id AND p.status IN ('pending','retry','running','interrupted') AND t.expires>?)
                  AND NOT EXISTS (SELECT 1 FROM task_tree t JOIN task_tree sibling ON sibling.root=t.root JOIN jobs active ON active.id=sibling.job WHERE t.job=jobs.id AND active.status='running')
                  AND ${UNHELD_JOBS_WHERE}
@@ -2673,6 +2676,10 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
         const failed = database
           .query("DELETE FROM jobs WHERE status IN ('failed', 'dead_letter') AND failed_at < ?")
           .run(failedBefore).changes;
+        database.run(`DELETE FROM task_wait WHERE job NOT IN (SELECT id FROM jobs);
+          DELETE FROM task_tree WHERE root NOT IN (SELECT root FROM task_tree JOIN jobs ON job=id);
+          DELETE FROM token_usage WHERE root NOT IN (SELECT root FROM task_tree);
+          DELETE FROM root_budget WHERE root NOT IN (SELECT root FROM task_tree);`);
         database
           .query(
             `DELETE FROM deliveries WHERE
@@ -3324,6 +3331,13 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
               if (retried) releaseOperations(id, now);
               return retried;
             }
+            database.run(
+              "UPDATE task_wait SET state='cancelled' WHERE series=(SELECT series FROM task_wait WHERE job=?) AND state='waiting'",
+              [id],
+            );
+            database.run(
+              "UPDATE task_tree SET cancelled=1 WHERE job IN (SELECT job FROM task_wait WHERE state='cancelled')",
+            );
             const cancelled = database.run(
               'WITH RECURSIVE subtree(id) AS (SELECT ? UNION SELECT job FROM task_tree JOIN subtree ON parent=subtree.id) UPDATE task_tree SET cancelled=1 WHERE job IN subtree AND cancelled=0',
               [id],
@@ -3334,6 +3348,10 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
               )
               .all(id, id);
             for (const { id } of targets) {
+              database.run(
+                "UPDATE task_wait SET state='cancelled' WHERE job=? AND state='waiting'",
+                [id],
+              );
               // The thread saw the eyes reaction and would otherwise never hear
               // again. A `running` job is the sharper case: the agent may already
               // have pushed a branch, and its own terminal write loses the fence.
@@ -3440,6 +3458,12 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
         ),
       receiveDelivery,
       autonomy: !!config.autonomousTokens,
+      dueTasks: (now: number) =>
+        attempt('due tasks', () => database.transaction(() => dueTasks(database, now)).immediate()),
+      fireTask: (row: ReturnType<typeof dueTasks>[number], now: number) =>
+        attempt('match task', () =>
+          database.transaction(() => fire(database, row, now)).immediate(),
+        ),
       followUp: (id: number, n: number, owner: string, grant: Grant, input: unknown) =>
         Effect.flatMap(Clock.currentTimeMillis, (now) =>
           attempt('follow up', () =>
