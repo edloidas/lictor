@@ -1309,7 +1309,7 @@ describe('qualifyNotification', () => {
     [['/issues/7/events', { body: events }], ...issueRoutes(issue(), [])] as const;
 
   // The whole point of the timeline fetch: an assignment carries no comment,
-  // so the mention scan cannot see it and the actor must come from `assigned`.
+  // so the mention scan cannot see it and the sender must come from `assigned`.
   it('acts on a trusted assignment with no mention anywhere', async () => {
     const result = await run(
       qualifyWith({
@@ -1327,6 +1327,37 @@ describe('qualifyNotification', () => {
     expect(work?.context).toEqual({ kind: 'assigned', id: 3001, number: 7 });
     expect(work?.contextUrl).toBe('https://github.com/edloidas/sandbox/issues/7');
   });
+
+  it('stores the trusted assigner when actor is the assignee', async () => {
+    const result = await run(
+      qualifyWith({
+        deliveryId: 'delivery',
+        thread: thread({ reason: 'assign' }),
+        policy,
+        cursorMs: undefined,
+      }),
+      eventsRoute([event({ actor: { login: 'adiutriel' }, assigner: { login: 'Edloidas' } })]),
+    );
+    const work = qualified(result.exit).work;
+    expect(work?.sender).toBe('edloidas');
+    expect(work?.reasons).toEqual(['assigned']);
+  });
+
+  it.each(['stranger', 'adiutriel', '', null])(
+    'never substitutes a trusted actor for assigner "%s"',
+    async (login) => {
+      const result = await run(
+        qualifyWith({
+          deliveryId: 'delivery',
+          thread: thread({ reason: 'assign' }),
+          policy,
+          cursorMs: undefined,
+        }),
+        eventsRoute([event({ assigner: login === null ? null : { login } })]),
+      );
+      expect(qualified(result.exit).work).toBeUndefined();
+    },
+  );
 
   it('drops an assignment from an untrusted actor', async () => {
     const result = await run(
