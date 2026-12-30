@@ -71,7 +71,7 @@ export const operate = (
       !visible(a.repository, a.number) ||
       a.account !== account ||
       (job &&
-        (job.work.repository !== a.repository ||
+        (job.work.repository.toLowerCase() !== a.repository.toLowerCase() ||
           job.work.subject.number !== a.number ||
           !job.work.targets.some((t) => t.toLowerCase() === account)))
     )
@@ -80,7 +80,9 @@ export const operate = (
     if (!rule.accepted || rule.execution === 'denied') return yield* refuse;
     const now = yield* Clock.currentTimeMillis;
     const digest = createHash('sha256')
-      .update(JSON.stringify(a, Object.keys(a).sort()))
+      .update(
+        JSON.stringify({ ...a, repository: a.repository.toLowerCase() }, Object.keys(a).sort()),
+      )
       .digest('hex');
     const cached = yield* queue.actionState(a.key);
     if (cached && cached.digest !== digest) return yield* refuse;
@@ -122,21 +124,13 @@ export const operate = (
         {
           deliveryId: ref,
           interactionId: ref,
-          repository: a.repository,
+          repository: issue.html_url.split('/').slice(3, 5).join('/'),
           subject,
           sender: account,
           targets: [account],
           reasons: ['mentioned'],
           ...(rule.execution === 'approval' ? { approvalRequired: true } : {}),
-          trigger: {
-            source: { kind: 'body', number: a.number },
-            url: subject.url,
-            text: a.body,
-            poster: account,
-            observedAt: now,
-            revision: ref,
-            clipped: false,
-          },
+          operatorInstruction: a.body,
         },
         policy.maxQueueDepth,
         policy.approvalExpiryMs,

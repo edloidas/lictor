@@ -25,7 +25,8 @@ const tool = (
   description,
   inputSchema: { type: 'object', properties, required, additionalProperties: false },
 });
-const target = { id: integer, repository: string, number: integer, account: string, key: string };
+const positive = { ...integer, minimum: 1 };
+const target = { id: positive, repository: string, number: positive, account: string, key: string };
 const action = (name: string, description: string, extra: Record<string, unknown> = {}) =>
   tool(name, description, { ...target, ...extra }, Object.keys({ ...target, ...extra }));
 const tools = [

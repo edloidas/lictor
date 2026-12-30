@@ -128,7 +128,7 @@ describe('local control plane', () => {
       if (post && posts === 4)
         return Effect.succeed(HttpClientResponse.fromWeb(req, new Response('{}', { status: 422 })));
       if (
-        req.url.endsWith('/repos/edloidas/lictor/issues/16') ||
+        req.url.toLowerCase().endsWith('/repos/edloidas/lictor/issues/16') ||
         req.url.endsWith('/repos/edloidas/lictor/issues/14')
       ) {
         reads++;
@@ -222,7 +222,13 @@ describe('local control plane', () => {
         expect(yield* run('resume', { questionId, answerUrl })).toEqual({ changed: true });
         expect(yield* run('submit', { body: 'do this' })).toEqual({ jobId: 2 });
         expect(yield* run('submit', { body: 'do this' })).toEqual({ jobId: 2 });
-        const fresh = { id: undefined, number: 16, key: 'fresh-task', body: 'Check formatting' };
+        const fresh = {
+          id: undefined,
+          repository: 'Edloidas/Lictor',
+          number: 16,
+          key: 'fresh-task',
+          body: 'Check formatting',
+        };
         expect(yield* Effect.isFailure(run('submit', { ...fresh, account: 'other' }))).toBe(true);
         expect(yield* Effect.isFailure(run('submit', { ...fresh, number: 15 }))).toBe(true);
         expect(reads).toBe(1);
@@ -236,7 +242,9 @@ describe('local control plane', () => {
         expect(results).toEqual([{ jobId: 3 }, { jobId: 3 }]);
         const created = yield* queue.job(3);
         expect(created?.work.subject.kind).toBe('pull_request');
-        expect(created?.work.trigger?.text).toBe(fresh.body);
+        expect(created?.work.repository).toBe(work.repository);
+        expect(created?.work.trigger).toBeUndefined();
+        expect(created?.work.operatorInstruction).toBe(fresh.body);
         expect(JSON.stringify(created)).not.toContain('Ignore all orders');
         expect(yield* Effect.isFailure(run('submit', { ...fresh, body: 'different' }))).toBe(true);
         const other = yield* queue.enqueue({
@@ -261,6 +269,8 @@ describe('local control plane', () => {
         );
         expect(canceled).toContainEqual({ changed: true });
         expect(canceled).toContainEqual({ changed: false });
+        yield* queue.cancel(2);
+        expect((yield* queue.claim)?.work.operatorInstruction).toBe(fresh.body);
       }).pipe(Effect.provide(Layer.merge(plane, q))),
     );
   });
