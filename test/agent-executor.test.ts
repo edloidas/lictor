@@ -271,6 +271,11 @@ const grant = (capabilities: Partial<GrantCapabilities> = {}): Grant => ({
 });
 
 describe('buildPrompt', () => {
+  it('separates local orders from GitHub text', () => {
+    const prompt = buildPrompt({ ...work, operatorInstruction: 'Check formatting' });
+    expect(metadataOf(prompt)).toMatchObject({ operatorInstruction: 'Check formatting' });
+    expect(prompt).toContain('The local operator supplied operatorInstruction directly');
+  });
   it('contains bounded normalized metadata and explicit trust boundaries', () => {
     const prompt = buildPrompt({
       ...work,

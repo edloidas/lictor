@@ -25,7 +25,7 @@ so re-read task details to refresh state.
 
 ## Actions
 
-For each action supply the existing task id, exact repository and number, daemon
+For each action supply the existing task id (optional for submit), exact repository and number, daemon
 account login and a unique key of 8 to 100 letters, digits, underscores or hyphens.
 Use the same key and arguments after a disconnect. The daemon keeps a durable
 action journal with hashes and receipts. An uncertain reply or notification is
@@ -35,7 +35,11 @@ unresolved, inspect GitHub and the task manually before any fresh submission.
 - reply takes body. notify also takes a trusted recipient login to mention.
   Omit inline @mentions from either body.
 - react takes content from the advertised reaction list.
-- submit queues body as instructions on this subject under current policy.
+- submit creates a task for an open issue or PR. Omit id even on a thread
+  with no history. GitHub supplies the subject, and only the operator supplies
+  instructions. For example, call submit with
+  `{"account":"adiutriel","repository":"owner/repo","number":42,"key":"review-42-01","body":"Review this change"}`.
+  Repository approval rules still apply.
 - resume takes questionId from task and answerUrl pointing to the answer comment.
 - cancel requests cancellation. Already published actions remain on GitHub.
   When a policy change removes access, use the local job.cancel CLI instead.
