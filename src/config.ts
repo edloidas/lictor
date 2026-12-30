@@ -135,6 +135,10 @@ const profilePath = (name: string) =>
 export class LictorConfig extends Effect.Service<LictorConfig>()('LictorConfig', {
   effect: Effect.gen(function* () {
     const databasePath = yield* statePath('LICTOR_DATABASE_PATH', 'lictor.sqlite');
+    const workspace = yield* Config.literal(
+      'temporary',
+      'worktree',
+    )('LICTOR_WORKSPACE').pipe(Config.withDefault('temporary' as const));
     const subjects = yield* sandboxSubjects;
     const binary = yield* profilePath('LICTOR_CODEX_BINARY');
     const source = yield* profilePath('LICTOR_CODEX_SOURCE');
@@ -145,6 +149,7 @@ export class LictorConfig extends Effect.Service<LictorConfig>()('LictorConfig',
     )('LICTOR_CODEX_SANDBOX').pipe(Config.withDefault('workspace-write' as const));
     const tools = yield* profilePath('LICTOR_CODEX_TOOLS');
     return {
+      ...(workspace === 'worktree' ? { workspace } : {}),
       ...(subjects._tag === 'Some' ? { sandboxSubjects: subjects.value } : {}),
       ...(tools || sandbox === 'read-only' || binary || source || skills
         ? { codexProfile: { binary, source, skills, sandbox, tools } }

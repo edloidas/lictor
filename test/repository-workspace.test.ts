@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -48,8 +49,9 @@ const policy = (clone: 'allowed' | 'denied' = 'denied'): RepositoryPolicy => ({
   },
 });
 
-const config = (home: string) =>
+const config = (home: string, linked = false) =>
   LictorConfig.make({
+    ...(linked ? { workspace: 'worktree' as const } : {}),
     githubToken: Redacted.make('test-token'),
     expectedLogin: 'adiutriel',
     trustedSenders: ['edloidas'],
@@ -85,9 +87,10 @@ const service = (
     bavail: 8 * 1024 * 1024,
     bsize: 512,
   }),
+  linked = false,
 ) =>
   RepositoryWorkspace.DefaultWithoutDependencies.pipe(
-    Layer.provide(Layer.succeed(LictorConfig, config(home))),
+    Layer.provide(Layer.succeed(LictorConfig, config(home, linked))),
     Layer.provide(Layer.succeed(ProcessRunner, ProcessRunner.make({ run }))),
     Layer.provide(Layer.succeed(DiskStat, DiskStat.make({ statfs }))),
     Layer.provide(
@@ -103,7 +106,7 @@ const service = (
     // `capability_audit`, asserted by reading the file after the run.
     Layer.provide(
       WorkQueue.DefaultWithoutDependencies.pipe(
-        Layer.provide(Layer.succeed(LictorConfig, config(home))),
+        Layer.provide(Layer.succeed(LictorConfig, config(home, linked))),
       ),
     ),
   );
@@ -158,6 +161,80 @@ const acquiring = (
   }).pipe(Effect.provide(service(home, run, statfs)));
 
 describe('RepositoryWorkspace', () => {
+  it('keeps concurrent linked checkouts, credentials and cleanup scoped to each job', async () => {
+    await withHome(async (home) => {
+      const git = (cwd: string, ...args: string[]) =>
+        execFileSync('git', args, {
+          cwd,
+          encoding: 'utf8',
+          env: {
+            PATH: process.env.PATH,
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_CONFIG_SYSTEM: '/dev/null',
+          },
+        }).trim();
+      git(home, 'init', '-q');
+      const commit = (text: string) => {
+        writeFileSync(join(home, 'report.md'), text);
+        git(home, 'add', 'report.md');
+        git(
+          home,
+          '-c',
+          'user.name=test',
+          '-c',
+          'user.email=test@example.org',
+          'commit',
+          '-qm',
+          text,
+        );
+      };
+      commit('old');
+      git(home, 'branch', 'older');
+      commit('new');
+      git(home, 'config', 'private.marker', 'personal');
+      const run: InstanceType<typeof ProcessRunner>['run'] = (request) =>
+        Effect.sync(() => {
+          const args = request.command
+            .slice(1)
+            .map((arg) => (arg.startsWith('https://github.com/') ? home : arg));
+          if (args.includes('worktree'))
+            expect(JSON.stringify(request.env)).not.toContain('c2VjcmV0');
+          git(request.cwd, ...args);
+          return ok();
+        });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const manager = yield* RepositoryWorkspace;
+          const [a, b] = yield* Effect.all(
+            [
+              manager.acquire(job, policy('allowed')),
+              manager.acquire({ ...job, id: 11, ref: 'older' }, policy('allowed')),
+            ],
+            { concurrency: 2 },
+          );
+          expect(git(a.path, 'show', 'HEAD:report.md')).toBe('new');
+          expect(git(b.path, 'show', 'HEAD:report.md')).toBe('old');
+          for (const [path, id] of [
+            [a.path, 10],
+            [b.path, 11],
+          ] as const) {
+            expect(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')).toBe(
+              join(sessionPath(home, id), 'store', '.git'),
+            );
+            expect(git(path, 'config', '--local', '--list')).not.toMatch(
+              /personal|extraheader|c2VjcmV0/i,
+            );
+          }
+          expect((yield* manager.collectArtifacts(10, ['report.md']))[0]?.state).toBe('retained');
+          yield* manager.release(10, { retain: false });
+          expect(existsSync(sessionPath(home, 10))).toBe(false);
+          expect(git(b.path, 'status', '--porcelain')).toBe('');
+          yield* manager.release(11, { retain: false });
+        }).pipe(Effect.provide(service(home, run, undefined, true))),
+      );
+    });
+  });
+
   it('clones a full session at sessions/job-<id>', async () => {
     await withHome(async (home) => {
       const calls: ProcessRequest[] = [];

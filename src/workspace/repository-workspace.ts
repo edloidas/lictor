@@ -359,6 +359,9 @@ export class RepositoryWorkspace extends Effect.Service<RepositoryWorkspace>()(
         GIT_CONFIG_VALUE_1: '/dev/null',
       });
 
+      const linked = config.workspace === 'worktree';
+      const checkoutPath = (session: string) => (linked ? join(session, 'checkout') : session);
+
       /**
        * Move a spent session aside for forensics, or delete it when even the
        * rename refuses. Never fails the job over a directory that was about to
@@ -590,9 +593,17 @@ export class RepositoryWorkspace extends Effect.Service<RepositoryWorkspace>()(
               return result;
             });
           const populate = Effect.gen(function* () {
+            // A shared Git directory would let one job change another job's refs and config.
+            const store = linked ? join(sessionPath, 'store') : sessionPath;
             const result = yield* audited(
               'git_clone',
-              ['git', 'clone', `https://github.com/${repository}.git`, sessionPath],
+              [
+                'git',
+                'clone',
+                ...(linked ? ['--no-checkout'] : []),
+                `https://github.com/${repository}.git`,
+                store,
+              ],
               root,
               authEnv(authorization),
             );
@@ -609,7 +620,7 @@ export class RepositoryWorkspace extends Effect.Service<RepositoryWorkspace>()(
               const fetch = yield* audited(
                 'git_fetch',
                 ['git', 'fetch', 'origin', job.ref],
-                sessionPath,
+                store,
                 authEnv(authorization),
               );
               if (fetch.exitCode !== 0) {
@@ -621,10 +632,22 @@ export class RepositoryWorkspace extends Effect.Service<RepositoryWorkspace>()(
                   retryable: false,
                 });
               }
+            }
+            const path = checkoutPath(sessionPath);
+            if (linked || job.ref !== undefined) {
               const checkout = yield* audited(
                 'git_checkout',
-                ['git', 'checkout', '--detach', 'FETCH_HEAD'],
-                sessionPath,
+                linked
+                  ? [
+                      'git',
+                      'worktree',
+                      'add',
+                      '--detach',
+                      path,
+                      job.ref === undefined ? 'HEAD' : 'FETCH_HEAD',
+                    ]
+                  : ['git', 'checkout', '--detach', 'FETCH_HEAD'],
+                store,
               );
               if (checkout.exitCode !== 0) {
                 return yield* new WorkspaceError({
@@ -634,10 +657,8 @@ export class RepositoryWorkspace extends Effect.Service<RepositoryWorkspace>()(
                 });
               }
             }
-            // No ref given: the clone already checked out remote default HEAD;
-            // pinning to `origin/HEAD` would override it.
 
-            return { path: sessionPath } satisfies JobWorkspace;
+            return { path } satisfies JobWorkspace;
           });
           // ! Once the directory exists, every non-success exit quarantines and
           // ! prunes before the job leaves the owned set — unmarking first would
@@ -762,7 +783,9 @@ export class RepositoryWorkspace extends Effect.Service<RepositoryWorkspace>()(
         jobId: number,
         claimed: readonly string[],
       ): Effect.Effect<readonly CollectedArtifact[]> =>
-        Effect.try(() => collectArtifactsFrom(join(root, `job-${jobId}`), claimed)).pipe(
+        Effect.try(() =>
+          collectArtifactsFrom(checkoutPath(join(root, `job-${jobId}`)), claimed),
+        ).pipe(
           Effect.orElseSucceed(() =>
             claimed.map(
               (path): CollectedArtifact => ({ path, state: 'rejected', reason: 'unreadable' }),
