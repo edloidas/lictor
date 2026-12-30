@@ -1309,7 +1309,7 @@ describe('qualifyNotification', () => {
     [['/issues/7/events', { body: events }], ...issueRoutes(issue(), [])] as const;
 
   // The whole point of the timeline fetch: an assignment carries no comment,
-  // so the mention scan cannot see it and the actor must come from `assigned`.
+  // so the mention scan cannot see it and the sender must come from `assigned`.
   it('acts on a trusted assignment with no mention anywhere', async () => {
     const result = await run(
       qualifyWith({

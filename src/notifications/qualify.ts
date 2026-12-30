@@ -457,7 +457,9 @@ const fetchTriggeringEvent = <E>(
         : event.event === 'review_request_removed' &&
             normalizeLogin(event.requested_reviewer?.login ?? '') === selfLogin;
     });
-    return rescinded ? undefined : { ...chosen.event, sender: chosen.sender };
+    if (rescinded) return undefined;
+    const { id, created_at } = chosen.event;
+    return { id, created_at, sender: chosen.sender };
   });
 
 const EditNode = Schema.Struct({
@@ -948,7 +950,7 @@ export const qualifyNotification = (input: {
           undefined,
         );
 
-      // Assignments carry no comment, so their actor comes from the timeline;
+      // Assignments carry no comment, so their sender comes from the timeline;
       // fetched even when a mention matched, because an untrusted participant
       // must not mute a trusted assignment with one throwaway mention.
       const reason = input.thread.reason;
