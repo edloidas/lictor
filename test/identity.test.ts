@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { HttpClient, HttpClientResponse } from '@effect/platform';
-import { Effect, Layer, Logger, Redacted, Ref } from 'effect';
+import { Effect, Layer, Logger, Redacted, Ref, TestClock, TestContext } from 'effect';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { GitHubClient } from '../src/github/client.ts';
 import { GitHubCredential } from '../src/github/credential.ts';
@@ -41,6 +41,7 @@ type Reply = {
 };
 
 const resolve = (options: {
+  readonly now?: number;
   readonly expectedLogin: string;
   readonly status?: number;
   readonly body?: unknown;
@@ -51,6 +52,7 @@ const resolve = (options: {
 }) =>
   Effect.runPromiseExit(
     Effect.gen(function* () {
+      if (options.now !== undefined) yield* TestClock.setTime(options.now);
       const calls = yield* Ref.make<string[]>([]);
       const stub = HttpClient.make((request) =>
         Ref.updateAndGet(calls, (items) => [...items, request.url]).pipe(
@@ -92,7 +94,10 @@ const resolve = (options: {
       const before = yield* Ref.get(calls);
       const identity = yield* service.verified;
       return { identity, calls: yield* Ref.get(calls), callsAtBuild: before.length };
-    }).pipe(Effect.provide(Logger.remove(Logger.defaultLogger))),
+    }).pipe(
+      Effect.provide(options.now === undefined ? Layer.empty : TestContext.TestContext),
+      Effect.provide(Logger.remove(Logger.defaultLogger)),
+    ),
   );
 
 describe('GitHubIdentity', () => {
@@ -157,6 +162,7 @@ describe('GitHubIdentity', () => {
 
   it('reads the expiry header GitHub returns for a token', async () => {
     const exit = await resolve({
+      now: Date.parse('2026-10-01T00:00:00Z'),
       expectedLogin: 'adiutriel',
       headers: { 'github-authentication-token-expiration': '2026-11-18 20:55:07 UTC' },
     });
@@ -278,8 +284,9 @@ describe('GitHubIdentity', () => {
 
   it('fails when the credential has already expired', async () => {
     const exit = await resolve({
+      now: Date.parse('2026-12-01T00:00:00Z'),
       expectedLogin: 'adiutriel',
-      headers: { 'github-authentication-token-expiration': '2020-01-01 00:00:00 UTC' },
+      headers: { 'github-authentication-token-expiration': '2026-11-18 20:55:07 UTC' },
     });
 
     expect(exit._tag).toBe('Failure');
