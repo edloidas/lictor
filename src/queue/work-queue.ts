@@ -23,8 +23,8 @@ import {
   type WorkItem,
   WorkItemSchema,
 } from '../work-item.ts';
-import { expire, type HistoryFilter, historySchema, remember, search } from './history.ts';
 import { installTasks, reserve, submit, tokens } from './autonomy.ts';
+import { expire, type HistoryFilter, historySchema, remember, search } from './history.ts';
 import { dueTasks, fire } from './waits.ts';
 
 const WORKER_LEASE_MS = 60_000;

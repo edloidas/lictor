@@ -1,5 +1,33 @@
 # Agent follow-ups
 
+## Try it locally
+
+Start with the [sandbox configuration](sandbox.md), a fresh database and an
+authorized Codex profile. Allow the selected repository, enable automatic
+execution and read access, and trust only your test sender. With literal
+credentials in .env run the following from the checkout.
+
+```sh
+LICTOR_ROOT_TOKENS=200000 LICTOR_EXECUTOR_OUTPUT_BYTES=1048576 bun run start
+```
+
+For 1Password references put with-secrets before bun. Ask the agent in the
+allowed thread to call follow_up once with the following arguments and finish
+the current job successfully.
+
+```json
+{"key":"watch","purpose":"Report the next issue change","event":"change"}
+```
+
+Edit the issue title after the parent completes. Check tasks and task in
+[operator MCP](operator.md) for a single child. The tool belongs to the job
+listener and is unavailable through the operator adapter.
+
+Run `bun test test/mcp-client.test.ts test/work-queue.test.ts` to exercise
+the stdio bridge, scheduler, cancellation and restart with stubbed GitHub.
+
+## Limits
+
 A positive LICTOR_ROOT_TOKENS enables follow_up and JSON usage accounting.
 Zero disables it. Enable only for trusted automatic work. Size the executor
 output buffer for the full JSON stream. Missing or truncated receipts block
