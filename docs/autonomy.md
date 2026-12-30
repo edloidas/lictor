@@ -37,8 +37,11 @@ The root reserves its remaining tokens for one attempt at a time. Dispatch
 requires at least 50000 unspent tokens. Pre-launch failures cost zero. Actual
 input and output settle after Codex exits. Codex reports usage after the turn
 and exposes no hard per-process token stop here. A single run can overshoot.
-Lower limits apply
-on restart, increases apply only to new roots. Each tree lasts at most 24 hours,
+Each complete turn counts input (including cached input once) and output.
+Missing usage after launch blocks further metered attempts. An unmetered
+root retry permanently closes that tree to autonomous descendants.
+Lower limits apply on restart, increases apply only to new roots.
+Only descendants expire after 24 hours from the initial claim,
 with three child levels and twelve jobs and attempts in total.
 
 Supply a stable key and short purpose. The live lease determines the parent.
@@ -54,10 +57,14 @@ Optional everyMs repeats at intervals of at least one minute. Missed intervals
 coalesce. For a single event use one of these values in event.
 
 - reply checks new issue comments from the original sender.
-- change checks the issue update timestamp.
+- change checks the issue update timestamp after parent completion and outbox delivery.
 - merge checks the current pull request.
 - ci_failure and ci_success check a 40-character commit sha in this repository.
 
-Probes require read access and sample GitHub once per minute per wait.
+Probes require read access and normally sample GitHub once per minute per wait.
+Startup clears outstanding probe reservations. Near expiry the last probe
+is advanced to the final scheduler interval.
 They page through comments and check runs. CI success requires
-a complete nonempty set. Waiting spends no model tokens.
+a complete nonempty set of successful, neutral or skipped checks.
+Failures include timeout, cancellation, action required, stale and startup failure.
+Waiting spends no model tokens.

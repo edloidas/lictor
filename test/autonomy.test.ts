@@ -58,7 +58,23 @@ test('a concurrent writer cannot spend the reserved allowance after a restart', 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+test('pre-launch recovery costs zero but a missing launched receipt blocks retries', () => {
+  using db = new Database(':memory:');
+  installTasks(db);
+  expect(reserve(db, 1, 1, 0, 50000)).toBe(true);
+  expect(reserve(db, 1, 2, 90000000, 50000)).toBe(true);
+  db.run('UPDATE token_usage SET launched=1 WHERE attempt=2');
+  expect(reserve(db, 1, 3, 90000001, 50000)).toBe(false);
+  expect(reserve(db, 1, 3, 90000002, 0)).toBe(true);
+  expect(reserve(db, 1, 4, 90000003, 50000)).toBe(false);
+});
 test('actual usage requires complete JSON receipts', () => {
+  const receipt =
+    '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":5}}';
+  expect(tokens([receipt, receipt].join('\n'))).toBe(30);
+  expect(tokens('{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}')).toBe(0);
+  expect(() => tokens(`${receipt}\n{"type":"turn.started"}`)).toThrow();
+  expect(() => tokens(`${receipt}\n{"type":"turn.failed"}`)).toThrow();
   expect(tokens('{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}')).toBe(
     15,
   );

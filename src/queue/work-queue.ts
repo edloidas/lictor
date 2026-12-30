@@ -1323,6 +1323,7 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
     const strandedJobs = "status = 'running' AND (lease_expires_at < ? OR worker_id = ?)";
     const startupRecovered = yield* attempt('recover startup jobs', () =>
       database.transaction(() => {
+        database.run("UPDATE task_wait SET next_probe=0 WHERE state='waiting' AND next_probe>0");
         database
           .query(
             `UPDATE attempts SET status = 'interrupted', finished_at = ?, error = 'process restarted'
@@ -3319,6 +3320,13 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
             }
             if (action === 'retry') {
               if (row.status !== 'failed' && row.status !== 'dead_letter') return false;
+              if (
+                database
+                  .query("SELECT 1 FROM task_wait WHERE job=? AND state IN ('cancelled','expired')")
+                  .get(id)
+              )
+                return false;
+              database.run('UPDATE task_tree SET cancelled=0 WHERE job=?', [id]);
               // The retried job writes its own outcome. A message describing the
               // one it replaces must not post after it.
               database
