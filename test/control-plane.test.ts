@@ -3,9 +3,12 @@ import { describe, expect, it } from 'bun:test';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { HttpClient, HttpClientResponse } from '@effect/platform';
 import { Effect, Layer, Redacted } from 'effect';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { ControlPlane, type ControlRequest, ControlServer } from '../src/control/control-plane.ts';
+import { GitHubClient } from '../src/github/client.ts';
+import { GitHubCredential } from '../src/github/credential.ts';
 import { CredentialHealth } from '../src/github/credential-health.ts';
 import { Policy, parsePolicy } from '../src/policy.ts';
 import { QueueError, WorkQueue } from '../src/queue/work-queue.ts';
@@ -92,6 +95,85 @@ const call = (path: string, request: ControlRequest) =>
   });
 
 describe('local control plane', () => {
+  it('fences operator actions and reconciles a lost comment receipt', async () => {
+    const cfg = Layer.succeed(LictorConfig, config('unused'));
+    const q = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(cfg));
+    const policy = Layer.effect(
+      Policy,
+      parsePolicy(
+        '[repositories]\nallow=["edloidas/lictor"]\n[defaults]\nsenders=["alice"]\n[defaults.capabilities]\ncomment=true',
+      ).pipe(Effect.map(Policy.make)),
+    );
+    let posts = 0;
+    let body = '';
+    const stub = HttpClient.make((req) => {
+      const post = req.method === 'POST';
+      if (post) {
+        posts++;
+        if (req.url.endsWith('/comments') && req.body._tag === 'Uint8Array')
+          body = JSON.parse(new TextDecoder().decode(req.body.body)).body;
+      }
+      const result = post ? { id: 123 } : [{ id: 123, body, user: { login: 'adiutriel' } }];
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          req,
+          new Response(JSON.stringify(result), { status: post && posts === 1 ? 502 : 200 }),
+        ),
+      );
+    });
+    const github = GitHubClient.DefaultWithoutDependencies.pipe(
+      Layer.provide(
+        Layer.merge(
+          GitHubCredential.DefaultWithoutDependencies.pipe(Layer.provide(cfg)),
+          Layer.succeed(HttpClient.HttpClient, stub),
+        ),
+      ),
+    );
+    const plane = ControlPlane.DefaultWithoutDependencies.pipe(
+      Layer.provide(Layer.mergeAll(cfg, q, policy, github, CredentialHealth.Default)),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const control = yield* ControlPlane;
+        const queue = yield* WorkQueue;
+        const { jobId: id } = yield* queue.enqueue({ ...work, approvalRequired: false });
+        const run = (command: string, extra: object = {}) =>
+          control.execute({
+            command: `operator.${command}`,
+            args: [
+              JSON.stringify({
+                id,
+                account: 'adiutriel',
+                number: 14,
+                repository: work.repository,
+                key: `example-${command}`,
+                ...extra,
+              }),
+            ],
+          });
+        expect(yield* Effect.isFailure(run('reply', { body: 'hello', number: 15 }))).toBe(true);
+        expect(yield* Effect.isFailure(run('reply', { body: 'hello', account: 'other' }))).toBe(
+          true,
+        );
+        expect(posts).toBe(0);
+        expect(yield* Effect.isFailure(run('reply', { body: 'hello' }))).toBe(true);
+        expect(yield* run('reply', { body: 'hello' })).toEqual({ id: 123 });
+        expect(yield* run('reply', { body: 'hello' })).toEqual({ id: 123 });
+        expect(posts).toBe(1);
+        expect(yield* run('react', { content: 'heart' })).toEqual({ id: 123 });
+        expect(yield* run('notify', { recipient: 'alice', body: 'news' })).toEqual({ id: 123 });
+        expect(body).toStartWith('@alice news');
+        expect(yield* run('submit', { body: 'do this' })).toEqual({ jobId: 2 });
+        expect(yield* run('submit', { body: 'do this' })).toEqual({ jobId: 2 });
+        const canceled = yield* Effect.all(
+          [run('cancel'), run('cancel', { key: 'another-cancel' })],
+          { concurrency: 2 },
+        );
+        expect(canceled).toContainEqual({ changed: true });
+        expect(canceled).toContainEqual({ changed: false });
+      }).pipe(Effect.provide(Layer.merge(plane, q))),
+    );
+  });
   it('serves state-checked commands over an owner-only Unix socket', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'lictor-control-'));
     const socketPath = join(directory, 'lictor.sock');
@@ -180,7 +262,7 @@ describe('local control plane', () => {
                   },
                 );
                 child.stdin.write(
-                  ['initialize', 'tools/list', 'tools/call']
+                  `${['initialize', 'tools/list', 'tools/call']
                     .map((method, id) =>
                       JSON.stringify({
                         jsonrpc: '2.0',
@@ -192,7 +274,7 @@ describe('local control plane', () => {
                         },
                       }),
                     )
-                    .join('\n') + '\n',
+                    .join('\n')}\n`,
                 );
                 child.stdin.end();
                 const stdout = await child.stdout.text();
@@ -746,6 +828,25 @@ describe('local control plane', () => {
             askedAt: Date.now(),
             expiresAt: Date.now() + 3_600_000,
           });
+          const questionId = (yield* queue.job(jobId))?.questionId;
+          expect(
+            yield* Effect.isFailure(
+              plane.execute({
+                command: 'operator.resume',
+                args: [
+                  JSON.stringify({
+                    id: jobId,
+                    account: 'adiutriel',
+                    number: 14,
+                    repository: work.repository,
+                    key: 'answer-01',
+                    questionId,
+                    answerUrl: answerUrl.replace('/14#', '/15#'),
+                  }),
+                ],
+              }),
+            ),
+          ).toBe(true);
           const notAUrl = yield* Effect.either(
             plane.execute({ command: 'job.answer', args: [String(jobId), 'ftp://elsewhere'] }),
           );

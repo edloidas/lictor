@@ -3,11 +3,13 @@ import { dirname } from 'node:path';
 import type { Socket } from 'bun';
 import { Clock, Data, Effect, Schema } from 'effect';
 import { LictorConfig } from '../config.ts';
+import { GitHubClient } from '../github/client.ts';
 import { CredentialHealth } from '../github/credential-health.ts';
 import { grantedTools, mintGrant } from '../github/grant.ts';
 import { Policy } from '../policy.ts';
 import { HistoryFilter } from '../queue/history.ts';
 import { type ArtifactRecord, type DeliveryFilter, WorkQueue } from '../queue/work-queue.ts';
+import { operate } from './operator-actions.ts';
 
 /** The reply is JSON: retained bytes go out as text where they decode, base64 where not. */
 const showArtifact = (artifact: ArtifactRecord) => {
@@ -90,6 +92,7 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
     const policy = yield* Policy;
     const queue = yield* WorkQueue;
     const health = yield* CredentialHealth;
+    const client = yield* Effect.serviceOption(GitHubClient);
 
     const mutate = (action: 'approve' | 'cancel' | 'retry', id: number) =>
       Effect.gen(function* () {
@@ -152,6 +155,28 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
       Effect.gen(function* () {
         const args = request.args ?? [];
         switch (request.command) {
+          case 'operator.submit':
+          case 'operator.resume':
+          case 'operator.cancel':
+          case 'operator.reply':
+          case 'operator.notify':
+          case 'operator.react':
+            return yield* operate(
+              request.command,
+              args[0] ?? '',
+              queue,
+              policy,
+              config.expectedLogin,
+              client._tag === 'Some' && !(yield* health.isRejected) ? client.value : undefined,
+            ).pipe(
+              Effect.mapError(
+                (error) =>
+                  new ControlError({
+                    code: typeof error === 'string' ? error : 'OPERATOR_FAILED',
+                    message: 'Operator action failed',
+                  }),
+              ),
+            );
           case 'operator.status':
           case 'status': {
             const diagnostics = yield* queue.diagnostics;

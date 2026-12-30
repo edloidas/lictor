@@ -898,6 +898,9 @@ const openDatabase = (path: string) =>
       const database = new Database(path, { create: true, strict: true });
       migrate(database);
       database.exec(historySchema);
+      database.exec(`CREATE TABLE IF NOT EXISTS operator_actions(
+        key TEXT PRIMARY KEY, digest TEXT NOT NULL, job INTEGER NOT NULL, action TEXT NOT NULL,
+        created INTEGER NOT NULL, receipt TEXT)`);
       if (
         !database
           .query("SELECT 1 FROM pragma_table_info('thread_liveness') WHERE name='origin'")
@@ -3443,10 +3446,29 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       setPollerCursor,
       backlog,
       history,
+      reserveAction: (key: string, digest: string, job: number, action: string, now: number) =>
+        attempt(
+          'reserve operator action',
+          database.transaction(() => {
+            const inserted = database
+              .query('INSERT OR IGNORE INTO operator_actions VALUES(?,?,?,?,?,NULL)')
+              .run(key, digest, job, action, now).changes;
+            const row = database
+              .query('SELECT digest,receipt FROM operator_actions WHERE key=?')
+              .get(key) as { digest: string; receipt: string | null };
+            return { ...row, inserted };
+          }),
+        ),
+      settleAction: (key: string, receipt: string) =>
+        attempt('settle operator action', () =>
+          database
+            .query('UPDATE operator_actions SET receipt=? WHERE key=? AND receipt IS NULL')
+            .run(receipt, key),
+        ),
       taskPage: (after: number, limit: number, id?: number) =>
         attempt('inspect tasks', () => {
           const items = database
-            .query(`SELECT id,status,attempts,created_at AS createdAt,updated_at AS updatedAt,outcome,
+            .query(`SELECT id,status,attempts,created_at AS createdAt,updated_at AS updatedAt,outcome,question_id AS questionId,
       CASE WHEN json_valid(payload) THEN json_extract(payload,'$.repository') END AS repository,
       CASE WHEN json_valid(payload) THEN json_extract(payload,'$.subject.number') END AS number
       FROM jobs WHERE id>? AND (? IS NULL OR id=?) ORDER BY id LIMIT ?`)

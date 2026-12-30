@@ -52,7 +52,9 @@ const ExecutorLive = AgentExecutor.DefaultWithoutDependencies.pipe(
 // The broker is reachable only from the agent's own listener. The operator plane
 // does not depend on it, so no operator command can route into a capability.
 const ControlLive = ControlPlane.DefaultWithoutDependencies.pipe(
-  Layer.provide(Layer.mergeAll(ConfigLive, PolicyLive, QueueLive, CredentialHealth.Default)),
+  Layer.provide(
+    Layer.mergeAll(ConfigLive, PolicyLive, QueueLive, CredentialHealth.Default, ClientLive),
+  ),
 );
 const ControlServerLive = ControlServer.DefaultWithoutDependencies.pipe(
   Layer.provide(Layer.merge(ConfigLive, ControlLive)),
