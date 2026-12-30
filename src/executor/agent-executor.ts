@@ -567,6 +567,7 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
                   profile.binary,
                   'exec',
                   '--ephemeral',
+                  ...(config.autonomousTokens ? ['--json'] : []),
                   '--color',
                   'never',
                   '--model',
@@ -660,6 +661,21 @@ export class AgentExecutor extends Effect.Service<AgentExecutor>()('AgentExecuto
                   ),
                 )
           ).pipe(
+            Effect.tap((result) =>
+              config.autonomousTokens &&
+              jobId !== undefined &&
+              attemptNumber !== undefined &&
+              result.exitCode === 0 &&
+              !result.stdoutTruncated
+                ? queue
+                    .recordUsage(jobId, attemptNumber, result.stdout)
+                    .pipe(
+                      Effect.catchAll(() =>
+                        Effect.logWarning('No reliable token receipt; blocking descendants'),
+                      ),
+                    )
+                : Effect.void,
+            ),
             Effect.flatMap((result) =>
               result.exitCode !== 0
                 ? Effect.fail(exitFailure(result, codexHome, config.executorOutputBytes))

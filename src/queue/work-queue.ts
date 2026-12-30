@@ -24,6 +24,7 @@ import {
   WorkItemSchema,
 } from '../work-item.ts';
 import { expire, type HistoryFilter, historySchema, remember, search } from './history.ts';
+import { installTasks, reserve, tokens } from './autonomy.ts';
 
 const WORKER_LEASE_MS = 60_000;
 const DAEMON_LEASE_MS = 30_000;
@@ -907,6 +908,7 @@ const openDatabase = (path: string) =>
           .get()
       )
         database.exec('ALTER TABLE thread_liveness ADD COLUMN origin TEXT');
+      installTasks(database);
       if (path !== ':memory:') {
         chmodSync(path, 0o600);
         for (const suffix of ['-wal', '-shm']) {
@@ -2018,6 +2020,14 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
                       row.id,
                     );
                   held.push(row.id);
+                  continue;
+                }
+                if (!reserve(database, row.id, attemptNumber, now, config.autonomousTokens ?? 0)) {
+                  insertOutboxFromJobs('failed', 'id = ?', [row.id], now);
+                  database.run(
+                    "UPDATE jobs SET status='dead_letter', outcome='failed',failed_at=?, updated_at=?,last_error='root budget unavailable or expired' WHERE id=?",
+                    [now, now, row.id],
+                  );
                   continue;
                 }
                 database
@@ -3410,6 +3420,13 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       });
 
     return {
+      recordUsage: (id: number, n: number, stdout: string) =>
+        attempt('record usage', () =>
+          database.run(
+            'UPDATE token_usage SET tokens=? WHERE job=? AND attempt=? AND tokens IS NULL',
+            [tokens(stdout), id, n],
+          ),
+        ),
       receiveDelivery,
       claimDelivery,
       finishDelivery,

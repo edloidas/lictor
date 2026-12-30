@@ -200,6 +200,15 @@ export class LictorConfig extends Effect.Service<LictorConfig>()('LictorConfig',
         'codex',
         'disabled',
       )('LICTOR_EXECUTOR').pipe(Config.withDefault('codex' as const)),
+      ...({
+        autonomousTokens: yield* Config.integer('LICTOR_ROOT_TOKENS').pipe(
+          Config.validate({
+            message: 'Expected a nonnegative token limit',
+            validation: (n) => Number.isSafeInteger(n) && n >= 0,
+          }),
+          Config.withDefault(0),
+        ),
+      } as { autonomousTokens?: number }),
       codexModel: yield* Config.string('LICTOR_CODEX_MODEL').pipe(
         Config.withDefault('gpt-5.6-luna'),
         Config.validate({
