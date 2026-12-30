@@ -3472,7 +3472,11 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       CASE WHEN json_valid(payload) THEN json_extract(payload,'$.repository') END AS repository,
       CASE WHEN json_valid(payload) THEN json_extract(payload,'$.subject.number') END AS number
       FROM jobs WHERE id>? AND (? IS NULL OR id=?) ORDER BY id LIMIT ?`)
-            .all(after, id ?? null, id ?? null, limit) as { id: number }[];
+            .all(after, id ?? null, id ?? null, limit) as {
+            id: number;
+            repository: string;
+            number: number;
+          }[];
           const recent =
             id === undefined
               ? undefined

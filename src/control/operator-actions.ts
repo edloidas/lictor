@@ -48,6 +48,7 @@ export const operate = (
   queue: WorkQueue,
   policy: Policy,
   account: string,
+  visible: (repository: string, number: number) => boolean,
   github?: GitHubClient,
 ) =>
   Effect.gen(function* () {
@@ -61,6 +62,7 @@ export const operate = (
     const job = yield* queue.job(a.id);
     if (
       !job ||
+      !visible(a.repository, a.number) ||
       a.account !== account ||
       job.work.repository !== a.repository ||
       job.work.subject.number !== a.number ||

@@ -149,6 +149,15 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
         return { changed, jobId: id };
       });
 
+    const visible = (repository: string, number: number) => {
+      if (typeof repository !== 'string' || !Number.isSafeInteger(number)) return false;
+      const rule = policy.forRepository(repository);
+      return (
+        rule.accepted &&
+        rule.capabilities.read === true &&
+        (config.sandboxSubjects?.includes(`${repository.toLowerCase()}#${number}`) ?? true)
+      );
+    };
     const execute = (
       request: ControlRequest,
     ): Effect.Effect<unknown, ControlError | import('../queue/work-queue.ts').QueueError> =>
@@ -167,6 +176,7 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
               queue,
               policy,
               config.expectedLogin,
+              visible,
               client._tag === 'Some' && !(yield* health.isRejected) ? client.value : undefined,
             ).pipe(
               Effect.mapError(
@@ -215,7 +225,9 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
             );
             if ((request.command === 'operator.task') !== (f.id !== undefined))
               return yield* new ControlError({ code: 'INVALID_TASK', message: 'Invalid task' });
-            return yield* queue.taskPage(f.after ?? 0, f.limit ?? 10, f.id);
+            const page = yield* queue.taskPage(f.after ?? 0, f.limit ?? 10, f.id);
+            const items = page.items.filter((i) => visible(i.repository, i.number));
+            return { ...page, items, recent: items.length ? page.recent : undefined };
           }
           case 'operator.inbox':
           case 'operator.search':
@@ -247,6 +259,7 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
             return {
               nextCursor,
               items: items
+                .filter((i) => visible(i.repository, i.number))
                 .filter(
                   (i) =>
                     request.command !== 'operator.inbox' ||

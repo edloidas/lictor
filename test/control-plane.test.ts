@@ -96,7 +96,10 @@ const call = (path: string, request: ControlRequest) =>
 
 describe('local control plane', () => {
   it('fences operator actions and reconciles a lost comment receipt', async () => {
-    const cfg = Layer.succeed(LictorConfig, config('unused'));
+    const cfg = Layer.succeed(
+      LictorConfig,
+      LictorConfig.make({ ...config('unused'), sandboxSubjects: ['edloidas/lictor#14'] }),
+    );
     const q = WorkQueue.DefaultWithoutDependencies.pipe(Layer.provide(cfg));
     const policy = Layer.effect(
       Policy,
@@ -165,6 +168,22 @@ describe('local control plane', () => {
         expect(body).toStartWith('@alice news');
         expect(yield* run('submit', { body: 'do this' })).toEqual({ jobId: 2 });
         expect(yield* run('submit', { body: 'do this' })).toEqual({ jobId: 2 });
+        const other = yield* queue.enqueue({
+          ...work,
+          deliveryId: 'other',
+          interactionId: 'other',
+          subject: { ...work.subject, number: 15 },
+          approvalRequired: false,
+        });
+        expect(
+          yield* Effect.isFailure(run('reply', { id: other.jobId, number: 15, body: 'hidden' })),
+        ).toBe(true);
+        expect(
+          yield* control.execute({
+            command: 'operator.task',
+            args: [JSON.stringify({ id: other.jobId })],
+          }),
+        ).toMatchObject({ items: [], recent: undefined });
         const canceled = yield* Effect.all(
           [run('cancel'), run('cancel', { key: 'another-cancel' })],
           { concurrency: 2 },
