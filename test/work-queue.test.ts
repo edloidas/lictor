@@ -2290,6 +2290,58 @@ describe('WorkQueue', () => {
     }
   });
 
+  it('restores a scoped follow-up once and cancels outstanding siblings', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'follow-'));
+    try {
+      const layer = () =>
+        WorkQueue.DefaultWithoutDependencies.pipe(
+          Layer.provide(
+            Layer.succeed(
+              LictorConfig,
+              LictorConfig.make({ ...config(join(dir, 'db')), autonomousTokens: 100 }),
+            ),
+          ),
+        );
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const q = yield* WorkQueue;
+          yield* q.enqueue(work('root'));
+          yield* q.claim;
+          yield* q.recordGrant(1, 1, q.ownerId, grant('parent'));
+          const create = (key: string) =>
+            q.followUp(1, 1, q.ownerId, grant('parent'), { key, purpose: 'check CI' });
+          expect(yield* create('first')).toBe(2);
+          expect(yield* create('first')).toBe(2);
+          expect(yield* create('second')).toBe(3);
+          expect(yield* q.claim).toBeUndefined();
+          yield* q.recordUsage(
+            1,
+            1,
+            '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+          );
+          yield* q.complete(1, 1, 'done');
+        }).pipe(Effect.provide(layer())),
+      );
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const q = yield* WorkQueue;
+          const child = yield* q.claim;
+          expect(child?.work.followUp?.parent).toBe(1);
+          expect(child?.grant?.fingerprint).toBe('parent');
+          yield* q.cancel(1);
+          yield* q.recordUsage(
+            2,
+            1,
+            '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
+          );
+          expect((yield* q.job(2))?.status).toBe('failed');
+          expect(yield* q.claim).toBeUndefined();
+        }).pipe(Effect.provide(layer())),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   const grant = (fingerprint: string): Grant => ({
     version: 1,
     repository: 'edloidas/lictor',

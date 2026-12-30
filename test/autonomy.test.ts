@@ -4,6 +4,9 @@ import { installTasks, reserve, tokens } from '../src/queue/autonomy.ts';
 
 test('root reservations survive schema reopen and consume the final allowance once', () => {
   using db = new Database(':memory:');
+  db.run(
+    "CREATE TABLE jobs(id INTEGER PRIMARY KEY,outcome TEXT); INSERT INTO jobs VALUES(1,'completed')",
+  );
   installTasks(db);
   expect(reserve(db, 1, 1, 0, 10)).toBe(true);
   installTasks(db);

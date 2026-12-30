@@ -1,5 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Schema } from 'effect';
+import type { Grant } from '../github/grant.ts';
+import { WorkItemSchema } from '../work-item.ts';
 
 export function installTasks(db: Database) {
   db.run(`CREATE TABLE IF NOT EXISTS task_tree(
@@ -43,6 +45,16 @@ export function reserve(db: Database, job: number, attempt: number, now: number,
   if (!limit || tree?.cancelled || (tree && tree.expires <= now) || (!tree && attempt !== 1))
     return false;
   const root = tree?.root ?? job;
+  if (
+    tree &&
+    job !== root &&
+    !db
+      .query(
+        "SELECT 1 FROM task_tree t JOIN jobs p ON t.parent=p.id WHERE t.job=? AND p.outcome='completed'",
+      )
+      .get(job)
+  )
+    return false;
   if (!tree)
     db.run('INSERT INTO task_tree(job,root,depth,expires) VALUES(?,?,0,?)', [
       job,
@@ -59,4 +71,74 @@ export function reserve(db: Database, job: number, attempt: number, now: number,
     return false;
   db.run('INSERT INTO token_usage(root,job,attempt) VALUES(?,?,?)', [root, job, attempt]);
   return true;
+}
+
+export const followTool = {
+  name: 'follow_up',
+  description:
+    'Continue the current authorized request after success. Inherits the recorded trigger and subject. Use a stable key across retries.',
+  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  inputSchema: {
+    type: 'object',
+    properties: {
+      key: { type: 'string', maxLength: 64 },
+      purpose: { type: 'string', maxLength: 1024 },
+    },
+    required: ['key', 'purpose'],
+    additionalProperties: false,
+  },
+};
+const request = Schema.Struct({
+  key: Schema.String.pipe(Schema.pattern(/^[a-zA-Z0-9_-]{1,64}$/)),
+  purpose: Schema.String.pipe(Schema.minLength(1), Schema.maxLength(1024)),
+});
+export function submit(
+  db: Database,
+  parent: number,
+  n: number,
+  owner: string,
+  grant: Grant,
+  input: unknown,
+  now: number,
+) {
+  const { key, purpose } = Schema.decodeUnknownSync(request, { onExcessProperty: 'error' })(input);
+  const row = db
+    .query<
+      { payload: string; root: number; depth: number; expires: number },
+      [number, number, string, number, number]
+    >(`SELECT payload,root,depth,expires FROM jobs JOIN task_tree ON job=id
+WHERE id=? AND attempts=? AND worker_id=? AND lease_expires_at>? AND status='running' AND cancelled=0 AND expires>? AND depth<3 AND grant IS NOT NULL`)
+    .get(parent, n, owner, now, now);
+  if (!row) throw new Error('Inactive or too deep');
+  const work = Schema.decodeUnknownSync(WorkItemSchema)(JSON.parse(row.payload));
+  const ref = `follow:${parent}:${key}`;
+  const prior = db
+    .query<{ id: number }, [string]>('SELECT id FROM jobs WHERE delivery_id=?')
+    .get(ref);
+  if (prior) return prior.id;
+  if (
+    db.query('SELECT 1 FROM task_tree WHERE root=? GROUP BY root HAVING count(*)>=12').get(row.root)
+  )
+    throw new Error('Tree full');
+  const payload = {
+    ...work,
+    deliveryId: ref,
+    interactionId: ref,
+    followUp: { parent, key, purpose },
+  };
+  const id = Number(
+    db.run(
+      `INSERT INTO jobs(delivery_id,interaction_id,payload,status,available_at,created_at,updated_at,ready_at,grant)
+VALUES(?,?,?,'pending',?,?,?,?,?)`,
+      [ref, ref, JSON.stringify(payload), now, now, now, now, JSON.stringify(grant)],
+    ).lastInsertRowid,
+  );
+  db.run('INSERT INTO task_tree(job,root,parent,depth,expires) VALUES(?,?,?,?,?)', [
+    id,
+    row.root,
+    parent,
+    row.depth + 1,
+    row.expires,
+  ]);
+  return id;
 }
