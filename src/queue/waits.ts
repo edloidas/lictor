@@ -19,11 +19,16 @@ export function dueTasks(db: Database, now: number) {
   const rows = db
     .query<
       Wait,
-      [number]
+      [number, number]
     >(`SELECT w.*,payload,created_at,root FROM task_wait w JOIN jobs ON id=w.job JOIN task_tree t ON t.job=w.job
-WHERE state='waiting' AND due<=? AND cancelled=0 AND status='pending' AND EXISTS(SELECT 1 FROM jobs p WHERE p.id=t.parent AND p.outcome='completed') ORDER BY due,w.job LIMIT 16`)
-    .all(now);
-  for (const row of rows) db.run('UPDATE task_wait SET due=? WHERE job=?', [now + 60000, row.job]);
+WHERE state='waiting' AND due<=? AND next_probe<=? AND cancelled=0 AND status='pending' AND EXISTS(SELECT 1 FROM jobs p WHERE p.id=t.parent AND p.outcome='completed') ORDER BY due,w.job LIMIT 16`)
+    .all(now, now);
+  for (const row of rows)
+    if (row.event)
+      db.run('UPDATE task_wait SET next_probe=? WHERE job=?', [
+        Math.min(now + 60000, row.deadline - 1),
+        row.job,
+      ]);
   return rows;
 }
 

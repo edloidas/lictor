@@ -15,6 +15,10 @@ export function installTasks(db: Database) {
  CREATE TABLE IF NOT EXISTS task_wait(job INTEGER PRIMARY KEY,series INTEGER NOT NULL,due INTEGER NOT NULL,deadline INTEGER NOT NULL,period INTEGER,event TEXT,sha TEXT,state TEXT NOT NULL DEFAULT 'waiting');
  CREATE INDEX IF NOT EXISTS due_tasks ON task_wait(state,due);
  CREATE INDEX IF NOT EXISTS usage_root ON token_usage(root);`);
+  if (!db.query("SELECT 1 FROM pragma_table_info('task_wait') WHERE name='next_probe'").get())
+    db.run('ALTER TABLE task_wait ADD COLUMN next_probe INTEGER NOT NULL DEFAULT 0');
+  if (!db.query("SELECT 1 FROM pragma_table_info('token_usage') WHERE name='launched'").get())
+    db.run('ALTER TABLE token_usage ADD COLUMN launched INTEGER NOT NULL DEFAULT 1');
 }
 
 const usage = Schema.Struct({
@@ -52,7 +56,8 @@ export function reserve(db: Database, job: number, attempt: number, now: number,
   const budget = db
     .query<{ ceiling: number }, [number]>('SELECT ceiling FROM root_budget WHERE root=?')
     .get(root);
-  if (!budget) return false;
+  const allowance = 50000;
+  if (!budget || Math.min(limit, budget.ceiling) < allowance) return false;
   if (
     tree &&
     job !== root &&
@@ -74,10 +79,14 @@ export function reserve(db: Database, job: number, attempt: number, now: number,
       .query(
         `SELECT 1 FROM token_usage WHERE root=? GROUP BY root HAVING count(*)>=12 OR count(tokens)<count(*) OR sum(tokens)>=?`,
       )
-      .get(root, Math.min(limit, budget.ceiling))
+      .get(root, Math.min(limit, budget.ceiling) - allowance + 1)
   )
     return false;
-  db.run('INSERT INTO token_usage(root,job,attempt) VALUES(?,?,?)', [root, job, attempt]);
+  db.run('INSERT INTO token_usage(root,job,attempt,launched) VALUES(?,?,?,0)', [
+    root,
+    job,
+    attempt,
+  ]);
   return true;
 }
 
@@ -90,6 +99,11 @@ export const followTool = {
     type: 'object',
     properties: {
       key: { type: 'string', maxLength: 64 },
+      contextRefs: {
+        type: 'array',
+        items: { type: 'string', enum: ['subject', 'trigger', 'answer', 'parent_result'] },
+        maxItems: 4,
+      },
       at: { type: 'integer', description: 'Unix milliseconds. Missed intervals coalesce.' },
       everyMs: { type: 'integer', minimum: 60000 },
       deadline: {
@@ -105,6 +119,11 @@ export const followTool = {
   },
 };
 const request = Schema.Struct({
+  contextRefs: Schema.optional(
+    Schema.Array(Schema.Literal('subject', 'trigger', 'answer', 'parent_result')).pipe(
+      Schema.maxItems(4),
+    ),
+  ),
   at: Schema.optional(Schema.NonNegativeInt),
   deadline: Schema.optional(Schema.NonNegativeInt),
   everyMs: Schema.optional(Schema.Int.pipe(Schema.greaterThanOrEqualTo(60000))),
@@ -122,9 +141,12 @@ export function submit(
   input: unknown,
   now: number,
 ) {
-  const { key, purpose, at, everyMs, deadline, event, sha } = Schema.decodeUnknownSync(request, {
-    onExcessProperty: 'error',
-  })(input);
+  const { key, purpose, contextRefs, at, everyMs, deadline, event, sha } = Schema.decodeUnknownSync(
+    request,
+    {
+      onExcessProperty: 'error',
+    },
+  )(input);
   const row = db
     .query<
       { payload: string; root: number; depth: number; expires: number },
@@ -135,6 +157,12 @@ WHERE id=? AND attempts=? AND worker_id=? AND lease_expires_at>? AND status='run
   if (!row) throw new Error('Inactive or too deep');
   if (event && !grant.capabilities.read) throw new Error('Event read denied');
   const work = Schema.decodeUnknownSync(WorkItemSchema)(JSON.parse(row.payload));
+  if (
+    contextRefs?.some(
+      (r) => (r === 'answer' && !work.answerUrl) || (r === 'trigger' && !work.trigger),
+    )
+  )
+    throw new Error('Missing context');
   const ref = `follow:${parent}:${key}`;
   const prior = db
     .query<{ id: number }, [string]>('SELECT id FROM jobs WHERE delivery_id=?')
@@ -148,7 +176,7 @@ WHERE id=? AND attempts=? AND worker_id=? AND lease_expires_at>? AND status='run
     ...work,
     deliveryId: ref,
     interactionId: ref,
-    followUp: { parent, key, purpose },
+    followUp: { parent, key, purpose, contextRefs },
   };
   const id = Number(
     db.run(

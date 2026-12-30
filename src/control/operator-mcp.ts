@@ -121,11 +121,25 @@ const handle = (line: string) =>
   });
 const decoder = new TextDecoder();
 let input = '';
+let oversized = false;
 for await (const chunk of Bun.stdin.stream()) {
   input += decoder.decode(chunk, { stream: true });
   let end = input.indexOf('\n');
   while (end >= 0) {
-    if (end > 32768) process.exit(3);
+    if (oversized || end > 131072) {
+      oversized = false;
+      await Bun.write(
+        Bun.stdout,
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Request too large' },
+        })}\n`,
+      );
+      input = input.slice(end + 1);
+      end = input.indexOf('\n');
+      continue;
+    }
     const response = await Effect.runPromise(
       handle(input.slice(0, end)).pipe(
         Effect.catchAll(() =>
@@ -141,5 +155,8 @@ for await (const chunk of Bun.stdin.stream()) {
     input = input.slice(end + 1);
     end = input.indexOf('\n');
   }
-  if (input.length > 32768) process.exit(3);
+  if (input.length > 131072) {
+    oversized = true;
+    input = '';
+  }
 }

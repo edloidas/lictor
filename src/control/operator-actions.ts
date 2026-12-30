@@ -98,12 +98,48 @@ export const operate = (
     const digest = createHash('sha256')
       .update(JSON.stringify(a, Object.keys(a).sort()))
       .digest('hex');
+    if (
+      (a.command === 'operator.reply' || a.command === 'operator.notify') &&
+      /@[\w-]/.test(a.body)
+    )
+      return yield* refuse;
+    const saved = yield* queue.actionState(a.key);
+    if (saved && saved.digest !== digest) return yield* refuse;
+    if (saved?.receipt) return yield* Schema.decodeUnknown(Schema.parseJson())(saved.receipt);
+    const client =
+      github && (!local || a.command === 'operator.resume')
+        ? yield* github.authenticated
+        : undefined;
+    if (a.command === 'operator.resume') {
+      if (!client || job.questionId !== a.questionId) return yield* refuse;
+      const commentId = a.answerUrl.split('#issuecomment-')[1];
+      if (!commentId || !/^\d+$/.test(commentId)) return yield* refuse;
+      const response = yield* client.get(`/repos/${a.repository}/issues/comments/${commentId}`);
+      if (response.status !== 200) return yield* refuse;
+      const answer = yield* Schema.decodeUnknown(
+        Schema.Struct({ html_url: Schema.String, user: Schema.Struct({ login: Schema.String }) }),
+      )(yield* response.json);
+      const author = answer.user.login.toLowerCase();
+      if (
+        answer.html_url !== a.answerUrl ||
+        !rule.trustedSenders.includes(author) ||
+        !job.questionAnswerers?.includes(author)
+      )
+        return yield* refuse;
+    }
+    if (
+      !saved &&
+      (a.command === 'operator.reply' || a.command === 'operator.notify') &&
+      (yield* queue.questionWaitingOn(a.repository, a.number))
+    )
+      return yield* refuse;
     const prior = yield* queue.reserveAction(a.key, digest, a.id, a.command, now);
     if (prior.digest !== digest) return yield* refuse;
     if (prior.receipt) return yield* Schema.decodeUnknown(Schema.parseJson())(prior.receipt);
     const finish = (result: object) =>
       queue.settleAction(a.key, JSON.stringify(result)).pipe(Effect.as(result));
-    if (local && !prior.inserted) return yield* Effect.fail('OPERATOR_UNRESOLVED');
+    if (local && a.command !== 'operator.submit' && !prior.inserted)
+      return yield* Effect.fail('OPERATOR_UNRESOLVED');
     if (a.command === 'operator.cancel')
       return yield* finish({ changed: yield* queue.cancel(a.id) });
     if (a.command === 'operator.resume') {
@@ -119,33 +155,38 @@ export const operate = (
     if (a.command === 'operator.submit') {
       const ref = `operator-${digest}`;
       const subject = job.work.subject;
-      const result = yield* queue.enqueue(
-        {
-          deliveryId: ref,
-          interactionId: ref,
-          repository: a.repository,
-          subject,
-          sender: account,
-          targets: [account],
-          reasons: ['mentioned'],
-          ...(rule.execution === 'approval' ? { approvalRequired: true } : {}),
-          trigger: {
-            source: { kind: 'body', number: a.number },
-            url: subject.url,
-            text: a.body,
-            poster: account,
-            observedAt: now,
-            revision: ref,
-            clipped: false,
+      const result = yield* queue
+        .enqueue(
+          {
+            deliveryId: ref,
+            interactionId: ref,
+            repository: a.repository,
+            subject,
+            sender: account,
+            targets: [account],
+            reasons: ['mentioned'],
+            ...(rule.execution === 'approval' ? { approvalRequired: true } : {}),
+            trigger: {
+              source: { kind: 'body', number: a.number },
+              url: subject.url,
+              text: a.body,
+              poster: account,
+              observedAt: now,
+              revision: ref,
+              clipped: false,
+            },
           },
-        },
-        policy.maxQueueDepth,
-        policy.approvalExpiryMs,
-      );
+          policy.maxQueueDepth,
+          policy.approvalExpiryMs,
+        )
+        .pipe(
+          Effect.tapError(() =>
+            prior.inserted ? queue.releaseAction(a.key, digest) : Effect.void,
+          ),
+        );
       return yield* finish({ jobId: result.jobId });
     }
-    if (!github) return yield* refuse;
-    const client = yield* github.authenticated;
+    if (!client) return yield* refuse;
     const path = `/repos/${a.repository}/issues/${a.number}`;
     const react = a.command === 'operator.react';
     const url = path + (react ? '/reactions' : '/comments');
@@ -176,20 +217,36 @@ export const operate = (
         return yield* finish({ id });
       });
     if (!prior.inserted && !react) {
-      const response = yield* client.get(`${url}?per_page=100&sort=created&direction=desc`);
-      if (response.status !== 200) return yield* refuse;
-      const rows = yield* Schema.decodeUnknown(Schema.Array(comment))(yield* response.json);
-      const found = rows.find(
-        (c) => c.user.login.toLowerCase() === account && c.body.endsWith(marker),
-      );
-      if (!found) return yield* Effect.fail('OPERATOR_UNRESOLVED');
-      return yield* landed(found.id);
+      const since = encodeURIComponent(new Date(prior.created - 300000).toISOString());
+      for (let page = 1; page <= 10; page++) {
+        const response = yield* client.get(`${url}?per_page=100&page=${page}&since=${since}`);
+        if (response.status !== 200) return yield* refuse;
+        const rows = yield* Schema.decodeUnknown(Schema.Array(comment))(yield* response.json);
+        const found = rows.find(
+          (c) => c.user.login.toLowerCase() === account && c.body.endsWith(marker),
+        );
+        if (found) return yield* landed(found.id);
+        if (rows.length < 100) break;
+      }
+      return yield* Effect.fail('OPERATOR_UNRESOLVED');
     }
-    if (!react && (yield* queue.questionWaitingOn(a.repository, a.number))) return yield* refuse;
+    if (!react && (yield* queue.questionWaitingOn(a.repository, a.number))) {
+      yield* queue.releaseAction(a.key, digest);
+      return yield* refuse;
+    }
     const payload = react ? { content: a.content } : { body: `${message}\n\n${marker}` };
     const response = yield* client.execute(
       HttpClientRequest.post(url).pipe(HttpClientRequest.bodyUnsafeJson(payload)),
     );
+    if (
+      response.status >= 400 &&
+      response.status < 500 &&
+      response.status !== 408 &&
+      prior.inserted
+    ) {
+      yield* queue.releaseAction(a.key, digest);
+      return yield* refuse;
+    }
     if (response.status !== 201 && response.status !== 200)
       return yield* Effect.fail('OPERATOR_UNRESOLVED');
     return yield* landed((yield* Schema.decodeUnknown(receipt)(yield* response.json)).id);
