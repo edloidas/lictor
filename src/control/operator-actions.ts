@@ -15,7 +15,13 @@ const target = {
   key: Schema.String.pipe(Schema.pattern(/^[\w-]{8,100}$/)),
 };
 const Action = Schema.Union(
-  Schema.Struct({ ...target, command: Schema.Literal('operator.reply', 'operator.submit'), body }),
+  Schema.Struct({ ...target, command: Schema.Literal('operator.reply'), body }),
+  Schema.Struct({
+    ...target,
+    id: Schema.optional(positive),
+    command: Schema.Literal('operator.submit'),
+    body,
+  }),
   Schema.Struct({
     ...target,
     command: Schema.Literal('operator.notify'),
@@ -59,22 +65,88 @@ export const operate = (
       { ...fields, command },
       { onExcessProperty: 'error' },
     );
-    const job = yield* queue.job(a.id);
+    const job = a.id === undefined ? undefined : yield* queue.job(a.id);
     if (
-      !job ||
+      (a.id !== undefined && !job) ||
       !visible(a.repository, a.number) ||
       a.account !== account ||
-      job.work.repository !== a.repository ||
-      job.work.subject.number !== a.number ||
-      !job.work.targets.some((t) => t.toLowerCase() === account)
+      (job &&
+        (job.work.repository !== a.repository ||
+          job.work.subject.number !== a.number ||
+          !job.work.targets.some((t) => t.toLowerCase() === account)))
     )
       return yield* refuse;
     const rule = policy.forRepository(a.repository);
     if (!rule.accepted || rule.execution === 'denied') return yield* refuse;
-    const local =
-      a.command === 'operator.cancel' ||
-      a.command === 'operator.resume' ||
-      a.command === 'operator.submit';
+    const now = yield* Clock.currentTimeMillis;
+    const digest = createHash('sha256')
+      .update(JSON.stringify(a, Object.keys(a).sort()))
+      .digest('hex');
+    const cached = yield* queue.actionState(a.key);
+    if (cached && cached.digest !== digest) return yield* refuse;
+    if (a.command === 'operator.submit') {
+      const ref = `operator-${digest}`;
+      if (cached?.receipt) return yield* Schema.decodeUnknown(Schema.parseJson())(cached.receipt);
+      if (!github || !a.body.trim()) return yield* refuse;
+      const client = yield* github.authenticated;
+      const path = `/repos/${a.repository}/issues/${a.number}`;
+      const response = yield* client.get(path);
+      if (response.status !== 200) return yield* refuse;
+      const issue = yield* Schema.decodeUnknown(
+        Schema.Struct({
+          number: positive,
+          title: Schema.String,
+          state: Schema.Literal('open'),
+          html_url: Schema.String,
+          pull_request: Schema.optional(Schema.Struct({ url: Schema.String })),
+        }),
+      )(yield* response.json);
+      const pr = issue.pull_request;
+      const url = `https://github.com/${a.repository}/${pr ? 'pull' : 'issues'}/${a.number}`;
+      if (
+        issue.number !== a.number ||
+        issue.html_url.toLowerCase() !== url.toLowerCase() ||
+        (pr &&
+          pr.url.toLowerCase() !==
+            `https://api.github.com/repos/${a.repository}/pulls/${a.number}`.toLowerCase())
+      )
+        return yield* refuse;
+      const subject = {
+        kind: pr ? ('pull_request' as const) : ('issue' as const),
+        number: a.number,
+        url: issue.html_url,
+        title: issue.title,
+      };
+      if (job && job.work.subject.kind !== subject.kind) return yield* refuse;
+      const result = yield* queue.enqueue(
+        {
+          deliveryId: ref,
+          interactionId: ref,
+          repository: a.repository,
+          subject,
+          sender: account,
+          targets: [account],
+          reasons: ['mentioned'],
+          ...(rule.execution === 'approval' ? { approvalRequired: true } : {}),
+          trigger: {
+            source: { kind: 'body', number: a.number },
+            url: subject.url,
+            text: a.body,
+            poster: account,
+            observedAt: now,
+            revision: ref,
+            clipped: false,
+          },
+        },
+        policy.maxQueueDepth,
+        policy.approvalExpiryMs,
+        { key: a.key, digest },
+      );
+      return { jobId: result.jobId };
+    }
+
+    if (!job) return yield* refuse;
+    const local = a.command === 'operator.cancel' || a.command === 'operator.resume';
     if (
       a.command === 'operator.resume' &&
       (!a.answerUrl.startsWith(`${job.work.subject.url}#issuecomment-`) ||
@@ -94,18 +166,13 @@ export const operate = (
         job.grant?.capabilities.comment === false)
     )
       return yield* refuse;
-    const now = yield* Clock.currentTimeMillis;
-    const digest = createHash('sha256')
-      .update(JSON.stringify(a, Object.keys(a).sort()))
-      .digest('hex');
+
     if (
       (a.command === 'operator.reply' || a.command === 'operator.notify') &&
       /@[\w-]/.test(a.body)
     )
       return yield* refuse;
-    const saved = yield* queue.actionState(a.key);
-    if (saved && saved.digest !== digest) return yield* refuse;
-    if (saved?.receipt) return yield* Schema.decodeUnknown(Schema.parseJson())(saved.receipt);
+    if (cached?.receipt) return yield* Schema.decodeUnknown(Schema.parseJson())(cached.receipt);
     const client =
       github && (!local || a.command === 'operator.resume')
         ? yield* github.authenticated
@@ -128,7 +195,7 @@ export const operate = (
         return yield* refuse;
     }
     if (
-      !saved &&
+      !cached &&
       (a.command === 'operator.reply' || a.command === 'operator.notify') &&
       (yield* queue.questionWaitingOn(a.repository, a.number))
     )
@@ -138,8 +205,7 @@ export const operate = (
     if (prior.receipt) return yield* Schema.decodeUnknown(Schema.parseJson())(prior.receipt);
     const finish = (result: object) =>
       queue.settleAction(a.key, JSON.stringify(result)).pipe(Effect.as(result));
-    if (local && a.command !== 'operator.submit' && !prior.inserted)
-      return yield* Effect.fail('OPERATOR_UNRESOLVED');
+    if (local && !prior.inserted) return yield* Effect.fail('OPERATOR_UNRESOLVED');
     if (a.command === 'operator.cancel')
       return yield* finish({ changed: yield* queue.cancel(a.id) });
     if (a.command === 'operator.resume') {
@@ -151,40 +217,6 @@ export const operate = (
           answerUrl: a.answerUrl,
         }),
       });
-    }
-    if (a.command === 'operator.submit') {
-      const ref = `operator-${digest}`;
-      const subject = job.work.subject;
-      const result = yield* queue
-        .enqueue(
-          {
-            deliveryId: ref,
-            interactionId: ref,
-            repository: a.repository,
-            subject,
-            sender: account,
-            targets: [account],
-            reasons: ['mentioned'],
-            ...(rule.execution === 'approval' ? { approvalRequired: true } : {}),
-            trigger: {
-              source: { kind: 'body', number: a.number },
-              url: subject.url,
-              text: a.body,
-              poster: account,
-              observedAt: now,
-              revision: ref,
-              clipped: false,
-            },
-          },
-          policy.maxQueueDepth,
-          policy.approvalExpiryMs,
-        )
-        .pipe(
-          Effect.tapError(() =>
-            prior.inserted ? queue.releaseAction(a.key, digest) : Effect.void,
-          ),
-        );
-      return yield* finish({ jobId: result.jobId });
     }
     if (!client) return yield* refuse;
     const path = `/repos/${a.repository}/issues/${a.number}`;

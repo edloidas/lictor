@@ -1856,7 +1856,12 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       );
     const history = (filter: typeof HistoryFilter.Type) =>
       attempt('search history', () => search(database, filter));
-    const enqueue = (input: WorkItem, maxDepth = 10_000, approvalExpiryMs?: number) =>
+    const enqueue = (
+      input: WorkItem,
+      maxDepth = 10_000,
+      approvalExpiryMs?: number,
+      submission?: { key: string; digest: string },
+    ) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         return yield* attempt(
@@ -1923,6 +1928,18 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
             const row = database
               .query('SELECT id FROM jobs WHERE delivery_id = ? OR interaction_id = ?')
               .get(work.deliveryId, work.interactionId) as { id: number };
+            if (submission) {
+              // A competing action using the same key must roll back this job too.
+              database
+                .query("INSERT INTO operator_actions VALUES(?,?,?,'operator.submit',?,?)")
+                .run(
+                  submission.key,
+                  submission.digest,
+                  row.id,
+                  now,
+                  JSON.stringify({ jobId: row.id }),
+                );
+            }
             if (result.changes && work.trigger)
               remember(
                 database,

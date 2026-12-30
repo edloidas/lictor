@@ -37,7 +37,12 @@ const tools = [
   action('react', 'React to the issue or PR', {
     content: { enum: ['+1', '-1', 'laugh', 'hooray', 'heart'] },
   }),
-  action('submit', 'Queue new instructions for an existing thread', { body: string }),
+  tool(
+    'submit',
+    'Queue explicit operator instructions for an open issue or PR. Omit id for a new task.',
+    { ...target, body: string },
+    ['repository', 'number', 'account', 'key', 'body'],
+  ),
   action('resume', 'Answer a parked task with a link to a comment', {
     answerUrl: string,
     questionId: string,
