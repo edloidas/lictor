@@ -898,6 +898,9 @@ const openDatabase = (path: string) =>
       const database = new Database(path, { create: true, strict: true });
       migrate(database);
       database.exec(historySchema);
+      database.exec(`CREATE TABLE IF NOT EXISTS operator_actions(
+        key TEXT PRIMARY KEY, digest TEXT NOT NULL, job INTEGER NOT NULL, action TEXT NOT NULL,
+        created INTEGER NOT NULL, receipt TEXT)`);
       if (
         !database
           .query("SELECT 1 FROM pragma_table_info('thread_liveness') WHERE name='origin'")
@@ -1853,7 +1856,12 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       );
     const history = (filter: typeof HistoryFilter.Type) =>
       attempt('search history', () => search(database, filter));
-    const enqueue = (input: WorkItem, maxDepth = 10_000, approvalExpiryMs?: number) =>
+    const enqueue = (
+      input: WorkItem,
+      maxDepth = 10_000,
+      approvalExpiryMs?: number,
+      submission?: { key: string; digest: string },
+    ) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         return yield* attempt(
@@ -1920,6 +1928,18 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
             const row = database
               .query('SELECT id FROM jobs WHERE delivery_id = ? OR interaction_id = ?')
               .get(work.deliveryId, work.interactionId) as { id: number };
+            if (submission) {
+              // A competing action using the same key must roll back this job too.
+              database
+                .query("INSERT INTO operator_actions VALUES(?,?,?,'operator.submit',?,?)")
+                .run(
+                  submission.key,
+                  submission.digest,
+                  row.id,
+                  now,
+                  JSON.stringify({ jobId: row.id }),
+                );
+            }
             if (result.changes && work.trigger)
               remember(
                 database,
@@ -3443,6 +3463,62 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       setPollerCursor,
       backlog,
       history,
+      actionState: (key: string) =>
+        attempt(
+          'inspect operator action',
+          () =>
+            database.query('SELECT digest,receipt FROM operator_actions WHERE key=?').get(key) as {
+              digest: string;
+              receipt: string | null;
+            } | null,
+        ),
+      releaseAction: (key: string, digest: string) =>
+        attempt('release unsent action', () =>
+          database
+            .query('DELETE FROM operator_actions WHERE key=? AND digest=? AND receipt IS NULL')
+            .run(key, digest),
+        ),
+      reserveAction: (key: string, digest: string, job: number, action: string, now: number) =>
+        attempt(
+          'reserve operator action',
+          database.transaction(() => {
+            const inserted = database
+              .query('INSERT OR IGNORE INTO operator_actions VALUES(?,?,?,?,?,NULL)')
+              .run(key, digest, job, action, now).changes;
+            const row = database
+              .query('SELECT digest,receipt,created FROM operator_actions WHERE key=?')
+              .get(key) as { created: number; digest: string; receipt: string | null };
+            return { ...row, inserted };
+          }),
+        ),
+      settleAction: (key: string, receipt: string) =>
+        attempt('settle operator action', () =>
+          database
+            .query('UPDATE operator_actions SET receipt=? WHERE key=? AND receipt IS NULL')
+            .run(receipt, key),
+        ),
+      taskPage: (after: number, limit: number, id?: number) =>
+        attempt('inspect tasks', () => {
+          const items = database
+            .query(`SELECT id,status,attempts,created_at AS createdAt,updated_at AS updatedAt,outcome,question_id AS questionId,
+      CASE WHEN json_valid(payload) THEN json_extract(payload,'$.repository') END AS repository,
+      CASE WHEN json_valid(payload) THEN json_extract(payload,'$.subject.number') END AS number
+      FROM jobs WHERE id>? AND (? IS NULL OR id=?) ORDER BY id LIMIT ?`)
+            .all(after, id ?? null, id ?? null, limit) as {
+            id: number;
+            repository: string;
+            number: number;
+          }[];
+          const recent =
+            id === undefined
+              ? undefined
+              : database
+                  .query(
+                    'SELECT number,status,started_at AS startedAt,finished_at AS finishedAt FROM attempts WHERE job_id=? ORDER BY number DESC LIMIT 20',
+                  )
+                  .all(id);
+          return { items, nextCursor: items.at(-1)?.id ?? after, recent };
+        }),
       rememberMessages,
       enqueue,
       claim,

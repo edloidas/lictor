@@ -271,6 +271,11 @@ const grant = (capabilities: Partial<GrantCapabilities> = {}): Grant => ({
 });
 
 describe('buildPrompt', () => {
+  it('separates local orders from GitHub text', () => {
+    const prompt = buildPrompt({ ...work, operatorInstruction: 'Check formatting' });
+    expect(metadataOf(prompt)).toMatchObject({ operatorInstruction: 'Check formatting' });
+    expect(prompt).toContain('The local operator supplied operatorInstruction directly');
+  });
   it('contains bounded normalized metadata and explicit trust boundaries', () => {
     const prompt = buildPrompt({
       ...work,
@@ -1149,6 +1154,7 @@ echo '${completedResult}' > "$2"
     expect(request.request?.env).toEqual({
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       HOME: '/tmp/lictor-workspace',
+      LICTOR_AGENT_JOB: '1',
       LANG: process.env.LANG ?? 'C.UTF-8',
       CODEX_HOME: join(stateDirOf(statePath), 'codex'),
       GIT_TERMINAL_PROMPT: '0',

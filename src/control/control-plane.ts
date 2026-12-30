@@ -3,11 +3,13 @@ import { dirname } from 'node:path';
 import type { Socket } from 'bun';
 import { Clock, Data, Effect, Schema } from 'effect';
 import { LictorConfig } from '../config.ts';
+import { GitHubClient } from '../github/client.ts';
 import { CredentialHealth } from '../github/credential-health.ts';
 import { grantedTools, mintGrant } from '../github/grant.ts';
 import { Policy } from '../policy.ts';
 import { HistoryFilter } from '../queue/history.ts';
 import { type ArtifactRecord, type DeliveryFilter, WorkQueue } from '../queue/work-queue.ts';
+import { operate } from './operator-actions.ts';
 
 /** The reply is JSON: retained bytes go out as text where they decode, base64 where not. */
 const showArtifact = (artifact: ArtifactRecord) => {
@@ -90,6 +92,7 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
     const policy = yield* Policy;
     const queue = yield* WorkQueue;
     const health = yield* CredentialHealth;
+    const client = yield* Effect.serviceOption(GitHubClient);
 
     const mutate = (action: 'approve' | 'cancel' | 'retry', id: number) =>
       Effect.gen(function* () {
@@ -146,12 +149,45 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
         return { changed, jobId: id };
       });
 
+    const visible = (repository: string, number: number) => {
+      if (typeof repository !== 'string' || !Number.isSafeInteger(number)) return false;
+      const rule = policy.forRepository(repository);
+      return (
+        rule.accepted &&
+        rule.capabilities.read === true &&
+        (config.sandboxSubjects?.includes(`${repository.toLowerCase()}#${number}`) ?? true)
+      );
+    };
     const execute = (
       request: ControlRequest,
     ): Effect.Effect<unknown, ControlError | import('../queue/work-queue.ts').QueueError> =>
       Effect.gen(function* () {
         const args = request.args ?? [];
         switch (request.command) {
+          case 'operator.submit':
+          case 'operator.resume':
+          case 'operator.cancel':
+          case 'operator.reply':
+          case 'operator.notify':
+          case 'operator.react':
+            return yield* operate(
+              request.command,
+              args[0] ?? '',
+              queue,
+              policy,
+              config.expectedLogin,
+              visible,
+              client._tag === 'Some' && !(yield* health.isRejected) ? client.value : undefined,
+            ).pipe(
+              Effect.mapError(
+                (error) =>
+                  new ControlError({
+                    code: typeof error === 'string' ? error : 'OPERATOR_FAILED',
+                    message: 'Operator action failed',
+                  }),
+              ),
+            );
+          case 'operator.status':
           case 'status': {
             const diagnostics = yield* queue.diagnostics;
             const diskAvailableBytes = yield* Effect.try({
@@ -172,6 +208,31 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
               credentialRejected: yield* health.isRejected,
             };
           }
+          case 'operator.task':
+          case 'operator.tasks': {
+            const f = yield* Schema.decodeUnknown(
+              Schema.parseJson(
+                Schema.Struct({
+                  id: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())),
+                  after: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.nonNegative())),
+                  limit: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.between(1, 10))),
+                }),
+              ),
+            )(args[0], { onExcessProperty: 'error' }).pipe(
+              Effect.mapError(
+                () => new ControlError({ code: 'INVALID_PAGE', message: 'Invalid page' }),
+              ),
+            );
+            if ((request.command === 'operator.task') !== (f.id !== undefined))
+              return yield* new ControlError({ code: 'INVALID_TASK', message: 'Invalid task' });
+            const page = yield* queue.taskPage(f.after ?? 0, f.limit ?? 10, f.id);
+            const items = page.items.filter((i) => visible(i.repository, i.number));
+            return { ...page, items, recent: items.length ? page.recent : undefined };
+          }
+          case 'operator.inbox':
+          case 'operator.search':
+          case 'operator.thread':
+          case 'operator.activity':
           case 'history.search': {
             const filter = yield* Schema.decodeUnknown(Schema.parseJson(HistoryFilter))(
               args[0] ?? '{}',
@@ -185,7 +246,54 @@ export class ControlPlane extends Effect.Service<ControlPlane>()('ControlPlane',
                   }),
               ),
             );
-            return yield* queue.history(filter);
+            if (request.command === 'history.search') return yield* queue.history(filter);
+            if (
+              (request.command === 'operator.thread' && (!filter.repository || !filter.number)) ||
+              (request.command === 'operator.search' && !filter.query)
+            )
+              return yield* new ControlError({ code: 'INVALID_FILTER', message: 'Missing filter' });
+            const { items, nextCursor } = yield* queue.history({
+              ...filter,
+              limit: Math.min(filter.limit ?? 10, 10),
+            });
+            return {
+              nextCursor,
+              items: items
+                .filter((i) => visible(i.repository, i.number))
+                .filter(
+                  (i) =>
+                    request.command !== 'operator.inbox' ||
+                    i.sender.toLowerCase() !== config.expectedLogin,
+                )
+                .map(
+                  ({
+                    id,
+                    repository,
+                    number,
+                    sender,
+                    editor,
+                    observedAt,
+                    jobId,
+                    text,
+                    clipped,
+                  }) => ({
+                    id,
+                    repository,
+                    number,
+                    sender,
+                    editor,
+                    observedAt,
+                    jobId,
+                    clipped: clipped || text.length > 4096,
+                    text: text
+                      .replace(
+                        /(?:github_pat_|gh[pousr]_|sk-)[\w-]+|["']?(?:authorization|token|password|secret)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)/gi,
+                        '[redacted]',
+                      )
+                      .slice(0, 4096),
+                  }),
+                ),
+            };
           }
           case 'job.list':
             return yield* queue.listJobs(Number(args[0] ?? 100));
