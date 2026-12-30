@@ -124,6 +124,7 @@ export type WorkItem = {
   };
   readonly contextUrl?: string;
   readonly context?: ContextRef;
+  readonly operatorInstruction?: string;
   readonly trigger?: TriggerRecord;
   /**
    * Where the answer to this job's earlier question was posted. The only field
@@ -203,6 +204,9 @@ export const WorkItemSchema: Schema.Schema<WorkItem> = Schema.Struct({
   }),
   contextUrl: Schema.optionalWith(Schema.String, { exact: true }),
   context: Schema.optionalWith(ContextRefSchema, { exact: true }),
+  operatorInstruction: Schema.optionalWith(Schema.String.pipe(Schema.maxLength(8192)), {
+    exact: true,
+  }),
   trigger: Schema.optionalWith(TriggerRecordSchema, { exact: true }),
   answerUrl: Schema.optionalWith(Schema.String, { exact: true }),
 });

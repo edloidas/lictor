@@ -2452,7 +2452,7 @@ describe('WorkQueue', () => {
         expect(yield* q.fireTask(timer, now)).toBe(true);
         expect(yield* q.fireTask(timer, now)).toBe(false);
         expect((yield* q.claim)?.id).toBe(2);
-        expect((yield* q.dueTasks(190000)).map((r) => r.job)).toEqual([6]);
+        expect((yield* q.dueTasks(190000)).map((r) => r.job)).toEqual([6, 3]);
         expect(yield* q.fireTask(reply, 200000)).toBe(false);
         yield* q.cancel(2);
         expect((yield* q.job(6))?.status).toBe('failed');

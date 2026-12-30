@@ -1323,6 +1323,7 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
     const strandedJobs = "status = 'running' AND (lease_expires_at < ? OR worker_id = ?)";
     const startupRecovered = yield* attempt('recover startup jobs', () =>
       database.transaction(() => {
+        database.run("UPDATE task_wait SET next_probe=0 WHERE state='waiting' AND next_probe>0");
         database
           .query(
             `UPDATE attempts SET status = 'interrupted', finished_at = ?, error = 'process restarted'
@@ -1860,7 +1861,12 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
       );
     const history = (filter: typeof HistoryFilter.Type) =>
       attempt('search history', () => search(database, filter));
-    const enqueue = (input: WorkItem, maxDepth = 10_000, approvalExpiryMs?: number) =>
+    const enqueue = (
+      input: WorkItem,
+      maxDepth = 10_000,
+      approvalExpiryMs?: number,
+      submission?: { key: string; digest: string },
+    ) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         return yield* attempt(
@@ -1927,6 +1933,18 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
             const row = database
               .query('SELECT id FROM jobs WHERE delivery_id = ? OR interaction_id = ?')
               .get(work.deliveryId, work.interactionId) as { id: number };
+            if (submission) {
+              // A competing action using the same key must roll back this job too.
+              database
+                .query("INSERT INTO operator_actions VALUES(?,?,?,'operator.submit',?,?)")
+                .run(
+                  submission.key,
+                  submission.digest,
+                  row.id,
+                  now,
+                  JSON.stringify({ jobId: row.id }),
+                );
+            }
             if (result.changes && work.trigger)
               remember(
                 database,
@@ -3319,6 +3337,13 @@ export class WorkQueue extends Effect.Service<WorkQueue>()('WorkQueue', {
             }
             if (action === 'retry') {
               if (row.status !== 'failed' && row.status !== 'dead_letter') return false;
+              if (
+                database
+                  .query("SELECT 1 FROM task_wait WHERE job=? AND state IN ('cancelled','expired')")
+                  .get(id)
+              )
+                return false;
+              database.run('UPDATE task_tree SET cancelled=0 WHERE job=?', [id]);
               // The retried job writes its own outcome. A message describing the
               // one it replaces must not post after it.
               database

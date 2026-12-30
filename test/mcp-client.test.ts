@@ -347,6 +347,7 @@ it('reopens the scheduler and matches second-page replies and CI once', async ()
               key: event,
               event,
               purpose: 'check result',
+              deadline: Date.now() + 30000,
               ...(event === 'reply' ? {} : { sha: 'a'.repeat(40) }),
             });
           yield* q.recordUsage(
@@ -355,6 +356,8 @@ it('reopens the scheduler and matches second-page replies and CI once', async ()
             '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}',
           );
           yield* q.complete(jobId, 1, 'done');
+          expect(yield* q.dueTasks(Date.now())).toHaveLength(2);
+          expect(yield* q.dueTasks(Date.now())).toHaveLength(0);
         }),
       true,
       dir,
