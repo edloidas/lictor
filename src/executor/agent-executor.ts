@@ -6,7 +6,7 @@ import { bounded } from '../bounded.ts';
 import { LictorConfig } from '../config.ts';
 import { AgentListener } from '../control/agent-listener.ts';
 import { describeCause } from '../diagnostics.ts';
-import { describeGrantedTools, type Grant } from '../github/grant.ts';
+import { describeGrantedTools, type Grant, toolCapabilities } from '../github/grant.ts';
 import { processAlive } from '../process-liveness.ts';
 import { type OperationRecord, WorkQueue } from '../queue/work-queue.ts';
 import type { WorkItem, WorkReason } from '../work-item.ts';
@@ -234,6 +234,15 @@ const reasonOf = (work: WorkItem): WorkReason | undefined =>
   work.continuation === true
     ? 'continued'
     : reasonPrecedence.find((candidate) => work.reasons.includes(candidate));
+
+export const responseRequirement = (work: WorkItem) => {
+  if (work.operatorInstruction !== undefined) return;
+  const trigger = reasonOf(work);
+  if (trigger === 'review_requested')
+    return { trigger, capability: toolCapabilities.create_review };
+  if (trigger === 'assigned' && work.subject.kind === 'issue')
+    return { trigger, capability: toolCapabilities.create_pull_request };
+};
 
 const taskBrief = (work: WorkItem): string => {
   if (work.operatorInstruction !== undefined)

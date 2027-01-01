@@ -201,6 +201,13 @@ for a person to finish, replying inside a thread, resolving one — and `merge`
 where the repository's policy allows it. `forcePush` and `deleteBranches` stay
 denied unless a specific repository asks for them.
 
+The worker logs a local warning when a review request lacks `review` or
+an issue assignment lacks `pullRequests`. Check `repository`, `trigger`
+and `missingCapability` in the log. The warning leaves permissions and execution
+unchanged. Opening a PR from an existing branch needs only `pullRequests`.
+Publishing new commits also requires `branches`, which this check cannot
+infer from an assignment alone.
+
 Reopening an issue or pull request leaves prior assignments and review
 requests inactive, including those made while closed. Remove and re-add
 the assignee or request review again after reopening. A trusted mention

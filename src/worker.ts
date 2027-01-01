@@ -1,7 +1,12 @@
 import { Cause, Clock, Context, Effect, Exit, Layer, PartitionedSemaphore, Ref } from 'effect';
 import { LictorConfig } from './config.ts';
 import { describeCause } from './diagnostics.ts';
-import { AgentExecutor, ExecutorError, type ExecutorResult } from './executor/agent-executor.ts';
+import {
+  AgentExecutor,
+  ExecutorError,
+  type ExecutorResult,
+  responseRequirement,
+} from './executor/agent-executor.ts';
 import { CredentialHealth } from './github/credential-health.ts';
 import { grantedTools, grantNarrowing, intersectGrant, mintGrant } from './github/grant.ts';
 import { canonicalRepository, Policy, policyRefusal } from './policy.ts';
@@ -136,6 +141,19 @@ const makeWorker = Effect.gen(function* () {
         }),
       );
       return true;
+    }
+
+    const required = responseRequirement(job.work);
+    if (required && !grant.capabilities[required.capability]) {
+      yield* Effect.logWarning('Job lacks the capability required for its response').pipe(
+        Effect.annotateLogs({
+          job: job.id,
+          attempt: job.attempts,
+          repository: job.work.repository,
+          trigger: required.trigger,
+          missingCapability: required.capability,
+        }),
+      );
     }
 
     // An agent holding no GitHub operation can neither do the work nor say so
