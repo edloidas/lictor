@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'bun:test';
-import { Effect } from 'effect';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Cause, Effect, Exit } from 'effect';
 import { ProcessError, ProcessRunner } from '../src/executor/process-runner.ts';
 
 /** The errno a signalling call raised, or `undefined` if it raised nothing. */
@@ -12,7 +15,101 @@ const errnoOf = (attempt: () => void): string | undefined => {
   }
 };
 
+const groupExited = (pgid: number) => {
+  const errno = errnoOf(() => process.kill(-pgid, 0));
+  if (errno !== undefined) return errno === 'ESRCH';
+
+  // An orphan can remain visible to kill(0) until its new parent reaps it.
+  const ps = Bun.spawnSync(['ps', '-A', '-o', 'pgid=', '-o', 'stat=']);
+  if (ps.exitCode !== 0) return false;
+  const members = ps.stdout
+    .toString()
+    .split('\n')
+    .map((row) => row.trim().split(/\s+/))
+    .filter(([id]) => Number(id) === pgid);
+  return members.length > 0 && members.every(([, state]) => state?.startsWith('Z'));
+};
+
 describe('ProcessRunner', () => {
+  const teardown = async (mode: 'timeout' | 'interrupt') => {
+    const cwd = mkdtempSync(join(tmpdir(), 'lictor-teardown-'));
+    const controller = new AbortController();
+    const ready = join(cwd, 'ready');
+    const terminated = join(cwd, 'terminated');
+    const forgotten: { id: number; terminated: boolean }[] = [];
+    let pgid = 0;
+    const script = `trap ': > terminated; exit 0' TERM
+      sh -c '${mode === 'timeout' ? 'trap "" TERM;' : ''} : > ready; exec sleep 30' &
+      wait`;
+    const run = Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const runner = yield* ProcessRunner;
+        return yield* runner.run({
+          command: ['sh', '-c', script],
+          cwd,
+          input: '',
+          timeoutMs: mode === 'timeout' ? 100 : 30_000,
+          outputLimitBytes: 64,
+          stderrRetention: 'head',
+          register: {
+            record: (id) =>
+              Effect.promise(async () => {
+                pgid = id;
+                const deadline = Date.now() + 5000;
+                while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(10);
+                expect(existsSync(ready)).toBe(true);
+                expect(id).toBeGreaterThan(1);
+                expect(groupExited(id)).toBe(false);
+                if (mode === 'interrupt') setTimeout(() => controller.abort(), 0);
+              }),
+            forget: (id) =>
+              Effect.sync(() => {
+                forgotten.push({ id, terminated: existsSync(terminated) });
+              }),
+          },
+        });
+      }).pipe(Effect.provide(ProcessRunner.layer)),
+      { signal: controller.signal },
+    );
+    // Leave time for cleanup before Bun abandons a stalled test.
+    const deadline = AbortSignal.timeout(9000);
+    try {
+      const exit = await Promise.race([
+        run,
+        new Promise<never>((_, reject) => {
+          deadline.addEventListener('abort', () => reject(deadline.reason), { once: true });
+        }),
+      ]);
+      expect(pgid).toBeGreaterThan(1);
+      expect(forgotten).toEqual([{ id: pgid, terminated: true }]);
+
+      const reapBy = Date.now() + 2000;
+      while (!groupExited(pgid)) {
+        if (Date.now() >= reapBy) throw new Error(`Process group ${pgid} is still running`);
+        await Bun.sleep(25);
+      }
+      pgid = 0;
+      return exit;
+    } finally {
+      controller.abort();
+      if (pgid > 1) errnoOf(() => process.kill(-pgid, 'SIGKILL'));
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  };
+
+  it('times out and kills a descendant that ignored SIGTERM after its parent exited', async () => {
+    const exit = await teardown('timeout');
+    if (Exit.isSuccess(exit)) throw new Error('Expected timeout');
+    const error = Cause.squash(exit.cause);
+    expect(error).toBeInstanceOf(ProcessError);
+    expect(error).toHaveProperty('message', 'Process timed out after 100ms');
+  }, 12_000);
+
+  it('allows graceful SIGTERM shutdown on interruption', async () => {
+    const exit = await teardown('interrupt');
+    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+  }, 12_000);
+
   it('captures only the configured number of bytes while draining the process', async () => {
     const result = await Effect.runPromise(
       Effect.gen(function* () {
