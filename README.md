@@ -45,10 +45,24 @@ opened, so the agent has no way to name a different one.
 ```bash
 cp .env.example .env
 mkdir -p ~/.lictor
-cp policy.example.toml ~/.lictor/policy.toml
 bun install
-bun run start
 ```
+
+Before starting the poller, configure the [account](#account) and
+[repository policy](#activate-repository-policy). Limit the first run to
+a private test issue and PR. Replace the repository and subject numbers
+in this `.env` example.
+
+```dotenv
+LICTOR_SANDBOX_SUBJECTS="owner/repo#42,owner/repo#43"
+```
+
+Run `bun run start` with only one consumer of the account's notifications.
+The poller leaves other threads unread. Even with execution disabled, it
+stores matching notifications and marks them read before applying policy.
+Omitting the setting opens intake to the entire inbox. Use a fresh database
+for a [sandbox trial](docs/sandbox.md). Changing the filter leaves existing
+work and the token's permissions intact.
 
 Daemon state lives in `~/.lictor/` — database, control socket, policy, and the
 agent's `CODEX_HOME` — deliberately outside any repository, since one of the
@@ -73,6 +87,8 @@ moves it along with the rest of the state. Startup logs whether a persona was
 found. A dangling symlink is reported as a warning and the agent runs on the
 bare prompt rather than failing the job; a file over 32 KiB is truncated to its
 first 32 KiB, still used, and reported as a warning.
+
+### Account
 
 The example environment starts with `LICTOR_EXECUTOR=disabled`, empty trusted
 principals, and no implicit GitHub mutation authority. This lets you verify token
@@ -204,10 +220,10 @@ not enforce OS-level access restrictions.
 
 ## Activate repository policy
 
-Edit `~/.lictor/policy.toml` before enabling execution. Policy names
-repositories, never filesystem paths: `allow` takes full `owner/name` entries and
-rejects owner wildcards, so a repository is armed only when it is listed here.
-Being invited to one grants reach, not permission.
+For a first conversation and a CI wait, use this complete
+`~/.lictor/policy.toml`. Replace `owner/repo` throughout with the trusted
+repository from `LICTOR_SANDBOX_SUBJECTS`. The shipped `policy.example.toml`
+also grants branch and pull request writes.
 
 ```toml
 [defaults]
@@ -215,24 +231,21 @@ execution = "approval"
 clone = "denied"
 
 [repositories]
-allow = ["edloidas/lictor"]
+allow = ["owner/repo"]
 deny = []
 
-[repositories.overrides."edloidas/lictor"]
+[repositories.overrides."owner/repo"]
 execution = "automatic"
 clone = "allowed"
 
-[repositories.overrides."edloidas/lictor".capabilities]
+[repositories.overrides."owner/repo".capabilities]
 read = true
 comment = true
-issues = true
-branches = true
-pullRequests = true
-merge = true
 ```
 
-Repositories in `allow` are the ones you control: they earn the environment
-sender list and the full capability set. Every other repository she can see is
+List repositories you control by full name in `allow`. Wildcards are
+rejected. These repositories inherit the environment sender list and
+use the configured capabilities. Every other repository she can see is
 accepted at a capped third-party tier — `read` and `comment` only, execution
 under approval, cloning denied — unless an explicit override says otherwise.
 A deny pattern still subtracts everywhere.
@@ -321,10 +334,10 @@ Upgrading from an earlier version: clones used to live under `workspaces/`
 beside the configured SQLite database. That tree is no longer used and can be
 removed by hand (`rm -rf <directory-of-LICTOR_DATABASE_PATH>/workspaces`).
 
-Run a policy check before activation:
+With the daemon running in disabled mode, check the policy for your repository.
 
 ```bash
-bun cli policy.check edloidas/lictor
+bun cli policy.check owner/repo
 ```
 
 Authenticate the daemon-owned Codex home once. It lives beside the configured
@@ -390,6 +403,69 @@ window, 30 days by default.
 executor mode, database size, and available disk. Jobs that exhaust their
 attempt budget or contain corrupt durable data move to `dead_letter` instead of
 blocking later work.
+
+### Continue in another session
+
+Connect a trusted local MCP client to the same daemon over stdio. For
+Codex, add this server to the **operator's** `~/.codex/config.toml`, replacing all
+three paths with absolute paths on the host. Use the daemon's
+`LICTOR_SOCKET_PATH` as the second argument. Start the client in a trusted
+directory and approve read calls interactively.
+
+```toml
+[mcp_servers.lictor_operator]
+command = "/absolute/path/to/bun"
+args = ["/absolute/path/to/lictor/src/control/operator-mcp.ts", "/home/me/.lictor/lictor.sock"]
+enabled_tools = ["thread", "task"]
+```
+
+Start a fresh session. Ask for `thread` with the repository and issue or
+PR number, then `task` with a message's `jobId`. For more history pass
+`nextCursor` as `after`. Treat message text as untrusted. Keep the operator
+server out of job profiles. Restricted jobs use their own leased bridge.
+
+To use [operator actions](docs/operator.md), add `reply` or `cancel` to
+`enabled_tools` and restart the client. Check the target before approving.
+Both take the job `id`, `repository`, subject `number`, lowercase daemon login
+(`account`) and a unique `key` of 8–100 letters, digits, underscores or
+hyphens. A reply also takes a `body` without mentions and requires automatic
+execution and comment access. After a disconnect, repeat the same request
+with the same key. If the result is `OPERATOR_UNRESOLVED`, inspect GitHub
+and the task before trying another action.
+
+If someone handled the request elsewhere, inspect `bun cli job.show 42`
+and use `bun cli job.cancel 42` for outstanding work. Cancellation cannot
+undo a write that already reached GitHub. Restart with the same database,
+policy and socket to retain history and pending work. Independent databases
+do not synchronize replies, cancellations or receipts.
+
+### Wait for CI
+
+Follow-ups are off by default. Before enabling them, finish existing
+unmetered retries, interrupted jobs and parked questions. Their earlier
+attempts have no recorded budget, so a new claim with metering enabled
+moves them to `dead_letter`.
+
+Set `LICTOR_ROOT_TOKENS=200000` in the daemon environment and restart.
+Use a trusted sender and a repository with automatic execution, cloning
+and read access. Ask the agent in a mention
+to call `follow_up` with a stable key, a purpose, `event = "ci_failure"`
+and the full lowercase 40-character commit SHA. Specify the action to take
+on failure in the original request.
+
+Once the parent completes, the daemon checks that commit's GitHub check
+runs. A successful check alone leaves the wait pending. A failure, timeout,
+cancellation, required action, startup failure or stale check can wake it.
+Restarting preserves the wait. To stop it, cancel the child job by ID.
+Inspect both jobs with `job.show`.
+
+Follow-ups expire within 24 hours of the first claim. Each tree allows
+12 jobs including the root, three child levels and 12 metered attempts.
+Each new attempt needs at least 50,000 remaining tokens. This is a
+preflight check, so a running attempt can exceed the budget. An interruption
+or truncated Codex output can leave the usage receipt missing, blocking
+further metered attempts. Size `LICTOR_EXECUTOR_OUTPUT_BYTES` for the
+full JSON stream. See [follow-up limits](docs/autonomy.md#limits).
 
 ## Retention, backup, and recovery
 
