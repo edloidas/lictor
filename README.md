@@ -122,9 +122,10 @@ path and `LICTOR_CODEX_MODEL` to choose a model. Paths support a leading
 `~/`. Use `LICTOR_CODEX_SANDBOX=read-only` for jobs that need no file edits.
 
 Keep `LICTOR_CODEX_HOME` dedicated to Lictor. Sign in there separately.
-Codex can use credentials, tools and hooks configured in this home. Every
-job of this daemon shares that authority. Use separate instances and homes
-for different trust levels.
+Keep this directory outside the system temporary directory so Codex can
+install its helpers. The trusted Codex controller authenticates there but
+ignores user configuration and rules. Its installed skills and the persona
+are trusted prompt content. Keep secrets out of both.
 
 To opt in, set `LICTOR_CODEX_SOURCE` to a separate personal Codex directory.
 At startup Lictor reads only the top-level `model_reasoning_effort`,
@@ -133,9 +134,12 @@ At startup Lictor reads only the top-level `model_reasoning_effort`,
 `LICTOR_CODEX_SKILLS` names comma-separated directories under its `skills/`.
 Their regular, symlink-free `SKILL.md` files become trusted prompt text
 for every job (32 KiB combined). Review them for secrets first.
-`LICTOR_CODEX_TOOLS` appends one trusted directory to the child PATH.
-Only put tools there that all jobs may run. Sandbox and broker restrictions
-still apply. Restart after changing preferences.
+`LICTOR_CODEX_TOOLS` appends a directory to PATH and grants **every job**
+read access to its full contents. Keep only the executables and resources
+these jobs need there. Use a dedicated directory separate from daemon state,
+both Codex homes and personal credentials. When enabling tools, use paths
+without `..` for the policy and control socket to avoid ambiguous symlink
+resolution. Restart after changing preferences.
 
 For example, set `LICTOR_CODEX_SOURCE=~/.codex` and
 `LICTOR_CODEX_HOME=~/.lictor/codex`. Use the separate login below.
@@ -145,6 +149,39 @@ Codex starts in `sessions/job-<id>/` with a separate temporary `HOME`.
 Run repository commands in `checkout/` and return artifact paths relative
 to that directory. The MCP client starts outside the session with the
 daemon's Bun executable.
+
+### Job isolation
+
+The daemon, Codex controller and MCP bridge run as the operator. They own
+the database, Codex login, per-job session and private sockets. Trust the
+installed binaries, system configuration and operator account. Keep private
+state under your home directory, outside system runtime paths, tool grants
+and job sessions. A compromised controller or another unsandboxed process
+running as the same user would still have operator access.
+
+On Linux, Codex uses OS isolation for job commands through a
+[named permission profile](https://learn.chatgpt.com/docs/permissions).
+Both modes allow the minimal system runtime, the Codex executable, bundled
+review resources, selected tools and the job's session. `read-only` allows
+no session edits. `workspace-write` permits writes inside that session,
+including `home/`, `checkout/` and the optional Git store. Shell commands
+use the job's `home/` for temporary files. Neither profile grants
+the rest of daemon state, other sessions, network access or escalation.
+Web search, apps, hooks, plugins and subagents are disabled. The trusted
+bridge connects only to the per-attempt socket. GitHub calls require a live
+lease and the job's effective grant. The operator socket stays separate.
+
+Verified on Linux with standalone Codex 0.180.0. Use a host that supports
+Codex's restricted filesystem sandbox. Legacy sandbox settings in system
+configuration can override named profiles. Before enabling jobs on a new
+host or upgrading Codex, run the following with Python 3 available. It
+uses local synthetic Responses and disposable credentials. Run with the
+same `LICTOR_CODEX_BINARY` or PATH as the daemon, in a trusted checkout.
+Leave execution disabled if the checks fail.
+
+```bash
+LICTOR_TEST_CODEX=1 bun test test/agent-executor.test.ts test/mcp-client.test.ts
+```
 
 The local Responses probe on Codex 0.180.0 loaded even a symlinked
 `AGENTS.md` when launched inside a checkout. Marking that checkout

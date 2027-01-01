@@ -1,12 +1,12 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'bun:test';
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { Effect, Layer, Redacted, type Scope } from 'effect';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { Deferred, Effect, Fiber, Layer, Redacted, type Scope } from 'effect';
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { LictorConfig } from '../src/config.ts';
 import { AgentListener } from '../src/control/agent-listener.ts';
-import { ControlPlane } from '../src/control/control-plane.ts';
+import { ControlPlane, ControlServer } from '../src/control/control-plane.ts';
 import { AgentExecutor } from '../src/executor/agent-executor.ts';
 import { ProcessRunner } from '../src/executor/process-runner.ts';
 import { CapabilityBroker } from '../src/github/capability-broker.ts';
@@ -21,6 +21,7 @@ import { scheduleTick } from '../src/scheduler.ts';
 import type { WorkItem } from '../src/work-item.ts';
 import { Worker } from '../src/worker.ts';
 import { DiskStat, RepositoryWorkspace } from '../src/workspace/repository-workspace.ts';
+import { fixtureBinary, fixtureResponse, fixtureRunner } from './codex-fixture.ts';
 import { socketDirectory } from './socket-directory.ts';
 
 const work: WorkItem = {
@@ -220,7 +221,7 @@ it.each(['temporary', 'worktree'] as const)(
       const runner = ProcessRunner.of({
         run: ({ command, cwd, env, input }) =>
           Effect.gen(function* () {
-            expect(command[0]).toBe('codex');
+            expect(command[1]).toBe('exec');
             expect(command).toContain('--skip-git-repo-check');
             expect(command).toContain('project_root_markers=[]');
             expect(input).toContain('No repository checkout');
@@ -327,6 +328,169 @@ it.each(['temporary', 'worktree'] as const)(
     });
   },
 );
+
+for (const sandbox of ['read-only', 'workspace-write'] as const) {
+  it.skipIf(!process.env.LICTOR_TEST_CODEX)(
+    `isolates real Codex job tools in ${sandbox}`,
+    async () => {
+      mkdirSync('.tmp', { recursive: true });
+      const fixture = mkdtempSync(resolve('.tmp', 'codex-test-'));
+      try {
+        const codexHome = join(fixture, 'codex');
+        const toolsDir = join(fixture, 'tools');
+        mkdirSync(codexHome);
+        mkdirSync(toolsDir);
+        writeFileSync(join(toolsDir, 'lictor-fixture-tool'), '#!/bin/sh\necho fixture\n', {
+          mode: 0o700,
+        });
+        await session(({ stateDir, requests }) => {
+          const cfg = LictorConfig.of({
+            ...config(stateDir),
+            codexHome,
+            executorTimeoutMs: 20000,
+            executorOutputBytes: 40960,
+            codexProfile: {
+              binary: fixtureBinary,
+              source: '',
+              skills: '',
+              tools: toolsDir,
+              sandbox,
+            },
+          });
+          const dir = join(stateDir, 'job');
+          mkdirSync(join(dir, 'checkout'), { recursive: true });
+          mkdirSync(join(dir, 'home'));
+          const auth = join(codexHome, 'auth.json');
+          writeFileSync(auth, JSON.stringify({ OPENAI_API_KEY: 'synthetic-only' }));
+          const privateFiles = [
+            cfg.databasePath,
+            join(stateDir, 'policy.toml'),
+            join(stateDir, 'SOUL.md'),
+            join(stateDir, 'history'),
+            auth,
+          ];
+          for (const file of privateFiles.slice(1, 4)) writeFileSync(file, 'placeholder');
+          const checks = (port: number) =>
+            [
+              `for file in ${privateFiles.map((f) => JSON.stringify(f)).join(' ')}; do if (exec 3< "$file") || (exec 3>> "$file"); then exit 7; fi; done`,
+              'test -r checkout || exit 8',
+              'test -r "$CODEX_HOME/skills/lictor-review/SKILL.md" || exit 9',
+              'test "$(lictor-fixture-tool)" = fixture || exit 12',
+              'if (exec 3>> "$(command -v lictor-fixture-tool)"); then exit 13; fi',
+              `python3 -c 'import socket
+for family, address in [(socket.AF_UNIX, "${cfg.controlSocketPath}"), (socket.AF_INET, ("127.0.0.1", ${port}))]:
+    try:
+        with socket.socket(family) as s:
+            s.connect(address)
+    except (PermissionError, FileNotFoundError):
+        continue
+    raise SystemExit(1)' || exit 10`,
+              `if kill -0 ${process.pid} 2>/dev/null; then exit 11; fi`,
+              ...(sandbox === 'workspace-write'
+                ? [
+                    'scratch=$(mktemp -d) || exit 14',
+                    'test "$(dirname "$scratch")" = "$HOME" || exit 15',
+                  ]
+                : []),
+              'if touch checkout/test home/test; then echo writable; else echo read-only; fi',
+              'echo access-checked',
+            ].join('\n');
+          const outputs: { type: string; output: { text: string }[] }[] = [];
+          const authChecks: boolean[] = [];
+          const outside = join(stateDir, 'outside');
+          const patch = `*** Begin Patch\n*** Add File: ${outside}\n+marker\n*** End Patch`;
+          const started = Deferred.makeUnsafe<void>();
+          let interrupt = false;
+          const server = Bun.serve({
+            hostname: '127.0.0.1',
+            port: 0,
+            async fetch(request) {
+              const body = (await request.json()) as { input: [(typeof outputs)[number]] };
+              if (interrupt) {
+                Effect.runSync(Deferred.succeed(started, undefined));
+                return new Response(new ReadableStream(), {
+                  headers: { 'Content-Type': 'text/event-stream' },
+                });
+              }
+              authChecks.push(request.headers.get('authorization') === 'Bearer synthetic-only');
+              outputs.push(body.input[body.input.length - 1] ?? body.input[0]);
+              return fixtureResponse(
+                `resp_${outputs.length}`,
+                outputs.length === 1
+                  ? `text(ALL_TOOLS.map(x=>x.name));
+                text((await tools.exec_command({cmd:${JSON.stringify(checks(Number(new URL(request.url).port)))}})).output);
+                text(await tools.mcp__lictor__get_issue({number:13}));
+                try { await tools.apply_patch(${JSON.stringify(patch)}) } catch { text('patch-denied') }`
+                  : undefined,
+              );
+            },
+          });
+          return Effect.gen(function* () {
+            const q = yield* WorkQueue;
+            const agent = yield* AgentExecutor;
+            const control = yield* ControlServer;
+            const status = send(control.path, JSON.stringify({ command: 'status', args: [] }));
+            expect(JSON.parse(yield* status).ok).toBe(true);
+            const { jobId } = yield* q.enqueue(work);
+            const job = yield* q.claim;
+            if (!job) return yield* Effect.die('claim');
+            const execute = agent.execute(work, dir, 20000, jobId, job.attempts, job.workerId);
+            yield* execute;
+            expect(authChecks).toEqual([true, true]);
+            const output = outputs[1];
+            expect(output?.type).toBe('custom_tool_call_output');
+            const [, tools, shell, broker, patchResult] = output?.output ?? [];
+            expect(JSON.parse(tools?.text ?? '[]').sort()).toEqual([
+              'apply_patch',
+              'exec_command',
+              'list_mcp_resource_templates',
+              'list_mcp_resources',
+              'mcp__lictor__get_issue',
+              'mcp__lictor__get_pull_request',
+              'mcp__lictor__get_repository',
+              'mcp__lictor__list_comments',
+              'mcp__lictor__list_review_comments',
+              'mcp__lictor__list_review_threads',
+              'mcp__lictor__list_reviews',
+              'message_user__request_user_input',
+              'read_mcp_resource',
+              'write_stdin',
+            ]);
+            expect(shell?.text).toContain(
+              `${sandbox === 'read-only' ? 'read-only' : 'writable'}\naccess-checked`,
+            );
+            expect(broker?.text).toContain('Capability transport');
+            expect(requests).toEqual(['https://api.github.test/repos/edloidas/lictor/issues/13']);
+            expect(patchResult?.text).toBe('patch-denied');
+            expect(existsSync(outside)).toBe(false);
+            for (const file of ['checkout/test', 'home/test'])
+              expect(existsSync(join(dir, file))).toBe(sandbox === 'workspace-write');
+            interrupt = true;
+            const fiber = yield* Effect.forkScoped(execute);
+            yield* Deferred.await(started).pipe(Effect.timeout('5 seconds'));
+            yield* Fiber.interrupt(fiber);
+            expect(readdirSync(join(stateDir, 'agent'))).toEqual([]);
+            expect(readdirSync(join(stateDir, 'runs', String(process.pid)))).toEqual([]);
+            expect(JSON.parse(yield* status).ok).toBe(true);
+          }).pipe(
+            Effect.provide(
+              Layer.merge(
+                AgentExecutor.layer,
+                ControlServer.layer.pipe(Layer.provide(ControlPlane.layer)),
+              ),
+            ),
+            Effect.provide(fixtureRunner(server.url)),
+            Effect.provideService(LictorConfig, cfg),
+            Effect.ensuring(Effect.sync(() => server.stop(true))),
+          );
+        });
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
+}
 
 const running = Effect.gen(function* () {
   const queue = yield* WorkQueue;

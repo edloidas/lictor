@@ -473,7 +473,7 @@ const makeAgentExecutor = Effect.gen(function* () {
     // `codex login` must be run against. Overridden by LICTOR_CODEX_HOME.
     join(config.stateDir, 'codex');
   yield* Effect.sync(() => mkdirSync(codexHome, { recursive: true, mode: 0o700 }));
-  const profile = yield* loadProfile(config.codexProfile, codexHome);
+  const profile = yield* loadProfile(config.codexProfile, codexHome, config);
   // Fatal on failure: a review job sent without its procedure would still run,
   // and improvise the review this skill exists to pin down.
   const reviewSkillDir = join(codexHome, 'skills', reviewSkillName);
@@ -600,20 +600,9 @@ const makeAgentExecutor = Effect.gen(function* () {
                 '--model',
                 config.codexModel,
                 ...profile.args,
+                '-c',
+                `shell_environment_policy.set.TMPDIR=${JSON.stringify(join(workdir, 'home'))}`,
                 ...mcpArgs,
-                // ! Approvals off, not merely a sandbox: with no human here, any
-                // ! policy that answers auto-approves escalation, and an escalated
-                // ! command runs outside the sandbox. Every knob is pinned here
-                // ! because CODEX_HOME's config.toml supplies whatever is not, and
-                // ! `--sandbox` fixes only the mode — not writable roots or network.
-                '--sandbox',
-                profile.sandbox,
-                '-c',
-                'approval_policy="never"',
-                '-c',
-                'sandbox_workspace_write.network_access=false',
-                '-c',
-                'sandbox_workspace_write.writable_roots=[]',
                 '--output-schema',
                 schemaPath,
                 '-o',
