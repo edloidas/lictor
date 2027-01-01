@@ -259,6 +259,14 @@ export type JobWorkspace = {
   readonly path: string;
 };
 
+type WorkspaceRequest = {
+  readonly id: number;
+  readonly repository: string;
+} & (
+  | { readonly scratch: true; readonly ref?: never }
+  | { readonly scratch?: never; readonly ref?: string }
+);
+
 const REF_FORBIDDEN = /[\s~^:?*[\\]/;
 const CONTROL_CHARACTER = /\p{Cc}/u;
 
@@ -453,10 +461,7 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
       return pruned;
     });
 
-  const prepare = (
-    job: { readonly id: number; readonly repository: string; readonly ref?: string },
-    policy: RepositoryPolicy,
-  ) =>
+  const prepare = (job: WorkspaceRequest, policy: RepositoryPolicy) =>
     Effect.gen(function* () {
       // The one check between a GitHub payload and a `join`.
       if (!isSafeRepository(job.repository)) {
@@ -469,7 +474,7 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
       const repository = canonicalRepository(job.repository);
       // Terminal checks before any filesystem or network work: neither the
       // policy, the name, nor a bad ref heals on retry.
-      if (policy.clone !== 'allowed') {
+      if (!job.scratch && policy.clone !== 'allowed') {
         return yield* new WorkspaceError({
           code: 'WORKSPACE_CLONE_DENIED',
           message: 'Repository cloning is denied by policy',
@@ -511,34 +516,14 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
         ),
       );
 
-      // ! One syscall: two probes can straddle a deletion and disagree with
-      // ! each other about the very space this decides on.
-      const freeBytes = () => {
-        const stats = disk.statfs(root);
-        return Number(stats.bavail) * Number(stats.bsize);
-      };
-      let availableBytes = yield* Effect.try({
-        try: freeBytes,
-        catch: (cause) =>
-          new WorkspaceError({
-            code: 'WORKSPACE_DISK_PROBE_FAILED',
-            message: 'Could not measure free disk space',
-            cause,
-          }),
-      });
-      if (availableBytes < MIN_FREE_BYTES) {
-        // Free space binds first, forensics second: reclaim past the cap,
-        // down to zero retained, then re-probe once. Otherwise "8 clones
-        // held" is stable and every job dies until an operator intervenes.
-        const reclaimed = yield* pruneRetained(0).pipe(
-          Effect.catch((cause) =>
-            Effect.logWarning('Could not reclaim retained sessions').pipe(
-              Effect.annotateLogs({ error: cause.message }),
-              Effect.as(0),
-            ),
-          ),
-        );
-        availableBytes = yield* Effect.try({
+      const checkCloneSpace = Effect.gen(function* () {
+        // ! One syscall: two probes can straddle a deletion and disagree with
+        // ! each other about the very space this decides on.
+        const freeBytes = () => {
+          const stats = disk.statfs(root);
+          return Number(stats.bavail) * Number(stats.bsize);
+        };
+        let availableBytes = yield* Effect.try({
           try: freeBytes,
           catch: (cause) =>
             new WorkspaceError({
@@ -548,18 +533,39 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
             }),
         });
         if (availableBytes < MIN_FREE_BYTES) {
-          return yield* new WorkspaceError({
-            code: 'WORKSPACE_DISK_EXHAUSTED',
-            message: 'Not enough free disk space to clone',
-            retryAfterMs: DISK_PRESSURE_WAIT_MS,
+          // Free space binds first, forensics second: reclaim past the cap,
+          // down to zero retained, then re-probe once. Otherwise "8 clones
+          // held" is stable and every job dies until an operator intervenes.
+          const reclaimed = yield* pruneRetained(0).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning('Could not reclaim retained sessions').pipe(
+                Effect.annotateLogs({ error: cause.message }),
+                Effect.as(0),
+              ),
+            ),
+          );
+          availableBytes = yield* Effect.try({
+            try: freeBytes,
+            catch: (cause) =>
+              new WorkspaceError({
+                code: 'WORKSPACE_DISK_PROBE_FAILED',
+                message: 'Could not measure free disk space',
+                cause,
+              }),
           });
+          if (availableBytes < MIN_FREE_BYTES) {
+            return yield* new WorkspaceError({
+              code: 'WORKSPACE_DISK_EXHAUSTED',
+              message: 'Not enough free disk space to clone',
+              retryAfterMs: DISK_PRESSURE_WAIT_MS,
+            });
+          }
+          yield* Effect.logInfo('Reclaimed retained sessions under disk pressure').pipe(
+            Effect.annotateLogs({ reclaimed }),
+          );
         }
-        yield* Effect.logInfo('Reclaimed retained sessions under disk pressure').pipe(
-          Effect.annotateLogs({ reclaimed }),
-        );
-      }
+      });
 
-      const authorization = yield* credential.gitAuthHeader;
       // Credential reaches git as env only — argv stays clean for the audit.
       const audited = (
         capability: string,
@@ -593,6 +599,25 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
           return result;
         });
       const populate = Effect.gen(function* () {
+        const path = checkoutPath(sessionPath);
+        if (job.scratch) {
+          yield* Effect.try({
+            try: () => {
+              // Quarantine can fail. Exclusive creation keeps an old checkout out of this run.
+              mkdirSync(sessionPath, { mode: 0o700 });
+              if (linked) mkdirSync(path, { mode: 0o700 });
+            },
+            catch: (cause) =>
+              new WorkspaceError({
+                code: 'WORKSPACE_CREATE_FAILED',
+                message: 'Could not create an empty job workspace',
+                cause,
+              }),
+          });
+          return { path };
+        }
+        yield* checkCloneSpace;
+        const authorization = yield* credential.gitAuthHeader;
         // A shared Git directory would let one job change another job's refs and config.
         const store = linked ? join(sessionPath, 'store') : sessionPath;
         const result = yield* audited(
@@ -633,7 +658,6 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
             });
           }
         }
-        const path = checkoutPath(sessionPath);
         if (linked || job.ref !== undefined) {
           const checkout = yield* audited(
             'git_checkout',
@@ -686,10 +710,7 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
       );
     });
 
-  const acquire = (
-    job: { readonly id: number; readonly repository: string; readonly ref?: string },
-    policy: RepositoryPolicy,
-  ) =>
+  const acquire = (job: WorkspaceRequest, policy: RepositoryPolicy) =>
     // Ownership claimed before any filesystem work: a session mid-clone is
     // protected even in the queue's stale-snapshot window. Idempotent with
     // prepare's own late-failure release.

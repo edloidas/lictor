@@ -12,7 +12,7 @@ A local GitHub automation daemon that gives Codex durable, policy-scoped work.
 
 Lictor polls the GitHub notifications API, commits each thread to SQLite before
 marking it read, acknowledges accepted work with an eyes reaction, runs it in a
-disposable clone of the repository, and posts the outcome back to the thread.
+disposable workspace, and posts the outcome back to the thread.
 GitHub credentials stay in the daemon; agent GitHub operations pass through a
 job-scoped, audited capability broker.
 
@@ -141,7 +141,7 @@ For example, set `LICTOR_CODEX_SOURCE=~/.codex` and
 `LICTOR_CODEX_HOME=~/.lictor/codex`. Use the separate login below.
 Never copy or link personal credentials into the daemon home.
 
-`LICTOR_WORKSPACE=temporary` (default) checks out the clone directly.
+When cloning is allowed, `LICTOR_WORKSPACE=temporary` (default) checks out the clone directly.
 With `LICTOR_WORKSPACE=worktree`, each job gets a fresh clone without
 a checkout in `sessions/job-<id>/store` and a detached linked worktree
 in `checkout` beside it. This requires a repository with a commit and
@@ -183,9 +183,15 @@ merge = true
 Repositories in `allow` are the ones you control: they earn the environment
 sender list and the full capability set. Every other repository she can see is
 accepted at a capped third-party tier — `read` and `comment` only, execution
-under approval, cloning denied — unless an explicit override says otherwise, so
-a stranger's prompt injection is bounded to "posts a comment after a human
-approved it." A deny pattern still subtracts everywhere.
+under approval, cloning denied — unless an explicit override says otherwise.
+A deny pattern still subtracts everywhere.
+
+With cloning denied, Lictor runs an approved mention or a continuation of
+that mention in an empty session. This requires approval mode, exactly the
+`read` and `comment` permissions and no scripts. The agent can use the broker
+to read GitHub context and reply. Lictor skips Git and supplies no Git
+credentials. Assignments, review requests and automatic jobs still require
+cloning. The local failure log names the trigger and the missing permission.
 
 Sender trust is per repository: `[defaults].senders` replaces the environment
 list everywhere, and `[repositories.overrides."repo"].senders` replaces it for
@@ -252,10 +258,9 @@ invisible to the agent, not merely refused at call time.
 
 When cloning is allowed, Lictor passes the token to Git as an `Authorization`
 header injected per command, without storing it in the remote URL or credential
-store. Every job gets its own disposable session: one full clone under
-`sessions/` beside the configured SQLite database, on a path keyed by job id that
-the daemon computes rather than one policy names. The session is deleted when the
-job finishes; if it failed, the tree is kept under a `.failed-` name for
+store. Each job gets a disposable session under `sessions/` beside the
+configured SQLite database, on a path keyed by job id that the daemon computes.
+Lictor deletes completed sessions and keeps failed ones under a `.failed-` name for
 forensics instead, capped by count so a repeatedly failing repository cannot fill
 the disk. Sessions left behind by a crash are swept by job id at startup and
 hourly thereafter. Network git operations (`clone`, `fetch`) are bounded by

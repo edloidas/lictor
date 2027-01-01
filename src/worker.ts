@@ -5,12 +5,20 @@ import {
   AgentExecutor,
   ExecutorError,
   type ExecutorResult,
+  reasonOf,
   responseRequirement,
 } from './executor/agent-executor.ts';
 import { CredentialHealth } from './github/credential-health.ts';
-import { grantedTools, grantNarrowing, intersectGrant, mintGrant } from './github/grant.ts';
+import {
+  type Grant,
+  grantedTools,
+  grantNarrowing,
+  intersectGrant,
+  mintGrant,
+} from './github/grant.ts';
 import { canonicalRepository, Policy, policyRefusal } from './policy.ts';
 import { WorkQueue } from './queue/work-queue.ts';
+import type { WorkItem } from './work-item.ts';
 import { RepositoryWorkspace, WorkspaceError } from './workspace/repository-workspace.ts';
 
 /**
@@ -29,6 +37,16 @@ const answerersFor = (
       .filter((login) => login !== '' && login !== selfLogin.toLowerCase()),
   ),
 ];
+
+const approvedConversation = (work: WorkItem, grant: Grant) => {
+  if (grant.decision !== 'approved' || work.approvalRequired !== false) return false;
+  const reason = reasonOf(work);
+  const trigger =
+    reason === 'continued' && typeof work.origin === 'object' ? work.origin.reason : reason;
+  if (trigger !== 'mentioned') return false;
+  const { read, comment, ...other } = grant.capabilities;
+  return read && comment && !Object.values(other).some(Boolean);
+};
 
 const makeWorker = Effect.gen(function* () {
   const config = yield* LictorConfig;
@@ -245,6 +263,12 @@ const makeWorker = Effect.gen(function* () {
       return true;
     }
 
+    const scratch =
+      repositoryPolicy.clone === 'denied' &&
+      repositoryPolicy.execution === 'approval' &&
+      repositoryPolicy.capabilities.scripts.length === 0 &&
+      approvedConversation(job.work, grant);
+    const checkout = ref === undefined ? {} : { ref };
     const retainWorkspace = yield* Ref.make(false);
     const keepArtifacts = (result: ExecutorResult) =>
       result.artifacts === undefined || result.artifacts.length === 0
@@ -280,7 +304,7 @@ const makeWorker = Effect.gen(function* () {
               {
                 id: job.id,
                 repository: job.work.repository,
-                ...(ref === undefined ? {} : { ref }),
+                ...(scratch ? { scratch: true as const } : checkout),
               },
               repositoryPolicy,
             ),
@@ -305,6 +329,7 @@ const makeWorker = Effect.gen(function* () {
                 job.attempts,
                 job.workerId,
                 grant,
+                scratch,
               ),
             ),
             // Quarantined for the post-mortem, not for a rerun: a retry
@@ -461,6 +486,14 @@ const makeWorker = Effect.gen(function* () {
               attempt: job.attempts,
               error: result.failure.message,
               errorCode: result.failure.retryable ? 'EXECUTOR_RETRYABLE' : 'EXECUTOR_FAILED',
+              ...(result.failure.cause instanceof WorkspaceError &&
+              result.failure.cause.code === 'WORKSPACE_CLONE_DENIED'
+                ? {
+                    repository: job.work.repository,
+                    trigger: reasonOf(job.work),
+                    missingCapability: 'clone',
+                  }
+                : {}),
               durationMs: now - claimedAt,
               ...(retryAt === undefined ? {} : { retryAt }),
             }),
