@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -26,6 +27,7 @@ import { skillBody } from '../src/executor/skills.ts';
 import type { Grant, GrantCapabilities } from '../src/github/grant.ts';
 import { WorkQueue } from '../src/queue/work-queue.ts';
 import type { WorkItem } from '../src/work-item.ts';
+import { fixtureBinary, fixtureResponse, fixtureRunner } from './codex-fixture.ts';
 
 const work: WorkItem = {
   deliveryId: 'delivery-1',
@@ -816,44 +818,22 @@ args=[${JSON.stringify(marker)}]`,
           port: 0,
           async fetch(request) {
             requests.push(await request.text());
-            const item = {
-              id: 'msg_1',
-              type: 'message',
-              role: 'assistant',
-              status: 'completed',
-              content: [{ type: 'output_text', text: completedResult, annotations: [] }],
-            };
-            const events = [
-              { type: 'response.created', response: { id: 'resp_1' } },
-              { type: 'response.output_item.done', output_index: 0, item },
-              {
-                type: 'response.completed',
-                response: { id: 'resp_1', status: 'completed', output: [item] },
-              },
-            ];
-            return new Response(
-              events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''),
-              {
-                headers: { 'Content-Type': 'text/event-stream' },
-              },
-            );
+            return fixtureResponse('resp_1');
           },
         });
         try {
+          write(join(home, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'synthetic-only' }));
           write(
             join(home, 'config.toml'),
-            `model_provider="fixture"
-[model_providers.fixture]
-name="fixture"
-base_url="${server.url}v1"
-wire_api="responses"
+            `sandbox_mode="danger-full-access"
+developer_instructions="UNTRUSTED_HOME"
 [projects.${JSON.stringify(checkout)}]
 trust_level="trusted"`,
           );
           const cfg = LictorConfig.of({
             ...config('codex', db),
             executorTimeoutMs: 12000,
-            codexProfile: { binary: '', source: '', skills: '', sandbox, tools: '' },
+            codexProfile: { binary: fixtureBinary, source: '', skills: '', sandbox, tools: '' },
           });
           await Effect.runPromise(
             Effect.flatMap(AgentExecutor, (agent) =>
@@ -867,7 +847,7 @@ trust_level="trusted"`,
               ),
             ).pipe(
               Effect.provide(AgentExecutor.layer),
-              Effect.provide(ProcessRunner.layer),
+              Effect.provide(fixtureRunner(server.url)),
               Effect.provideService(AgentListener, recordingListener([])),
               Effect.provide(WorkQueue.layer),
               Effect.provideService(LictorConfig, cfg),
@@ -889,13 +869,53 @@ trust_level="trusted"`,
   it('rejects missing binaries, shared homes and untrusted skill paths', async () => {
     const home = dirname(tempStatePath());
     const source = dirname(tempStatePath());
+    const state = {
+      stateDir: dirname(tempStatePath()),
+      policyPath: tempStatePath(),
+      controlSocketPath: tempStatePath(),
+    };
     const base = { binary: '', source, skills: '', sandbox: 'workspace-write', tools: '' };
     const invalid = (options: Partial<typeof base>) =>
-      Effect.runPromise(Effect.isFailure(loadProfile({ ...base, ...options }, home)));
+      Effect.runPromise(Effect.isFailure(loadProfile({ ...base, ...options }, home, state)));
     expect(await invalid({})).toBe(true);
     writeFileSync(join(source, 'config.toml'), '');
     writeFileSync(join(home, 'config.toml'), '');
     expect(await invalid({ source: home })).toBe(true);
+    expect(await invalid({ tools: home })).toBe(true);
+    expect(await invalid({ tools: source })).toBe(true);
+    expect(await invalid({ tools: dirname(home) })).toBe(true);
+    expect(await invalid({ tools: state.stateDir })).toBe(true);
+    expect(await invalid({ tools: dirname(state.policyPath) })).toBe(true);
+    expect(await invalid({ tools: dirname(state.controlSocketPath) })).toBe(true);
+    const tools = dirname(tempStatePath());
+    expect(await invalid({ tools })).toBe(false);
+    symlinkSync(state.stateDir, join(tools, 'shared'));
+    expect(await invalid({ tools: join(tools, 'shared') })).toBe(true);
+    const alias = join(source, 'tools-alias');
+    symlinkSync(tools, alias);
+    mkdirSync(join(tools, 'child'));
+    const childAlias = join(source, 'child-alias');
+    symlinkSync(join(tools, 'child'), childAlias);
+    expect(
+      await Effect.runPromise(
+        Effect.isFailure(
+          loadProfile({ ...base, tools }, home, {
+            ...state,
+            controlSocketPath: `${childAlias}/../socket`,
+          }),
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      await Effect.runPromise(
+        Effect.isFailure(
+          loadProfile({ ...base, tools }, home, {
+            ...state,
+            controlSocketPath: join(alias, 'socket'),
+          }),
+        ),
+      ),
+    ).toBe(true);
     expect(await invalid({ binary: join(home, 'missing') })).toBe(true);
     expect(await invalid({ skills: '../escape' })).toBe(true);
     mkdirSync(join(source, 'skills', 'unsafe'), { recursive: true });
@@ -908,6 +928,8 @@ trust_level="trusted"`,
       const db = tempStatePath();
       const root = dirname(db);
       const binary = join(root, 'fake codex');
+      const shim = join(root, 'dispatcher');
+      symlinkSync(shim, binary);
       const source = join(root, 'source');
       mkdirSync(join(source, 'skills', 'trusted'), { recursive: true });
       writeFileSync(join(source, 'skills', 'trusted', 'SKILL.md'), 'trusted procedure');
@@ -916,9 +938,10 @@ trust_level="trusted"`,
         'model_reasoning_effort="high"\n[mcp_servers.private]\ncommand="secret-command"',
       );
       writeFileSync(
-        binary,
+        shim,
         `#!/bin/sh
 set -eu
+test "\${0##*/}" = "fake codex"
 test -d "$HOME"
 test "$HOME" != "$PWD"
 printf '%s' "$HOME" > home-path
@@ -960,7 +983,9 @@ echo '${completedResult}' > "$2"
       expect(new Set(homes).size).toBe(2);
       for (const dir of dirs) {
         const args = readFileSync(join(dir, 'arguments'), 'utf8');
-        expect(args).toContain(personal ? 'read-only' : 'workspace-write');
+        expect(args).toContain(
+          `default_permissions="${personal ? 'read-only' : 'workspace-write'}"`,
+        );
         expect(args).not.toContain('secret-command');
         expect(args.includes('model_reasoning_effort="high"')).toBe(personal);
         expect(readFileSync(join(dir, 'prompt'), 'utf8').includes('trusted procedure')).toBe(
@@ -1273,8 +1298,13 @@ echo '${completedResult}' > "$2"
 
     expect(request.output).toEqual({ status: 'completed', summary: 'completed' });
     const resultPath = resultPathOf(request.request?.command ?? []);
+    const codex = Bun.which('codex');
+    const readPaths = [
+      join(realpathSync(stateDirOf(statePath)), 'codex/skills/lictor-review'),
+      ...(codex ? [realpathSync(codex)] : []),
+    ];
     expect(request.request?.command).toEqual([
-      'codex',
+      codex ?? 'codex',
       'exec',
       '--ephemeral',
       '--skip-git-repo-check',
@@ -1284,14 +1314,37 @@ echo '${completedResult}' > "$2"
       'never',
       '--model',
       'gpt-5.6-luna',
-      '--sandbox',
-      'workspace-write',
+      '--ignore-user-config',
+      '--ignore-rules',
+      '--strict-config',
+      '--no-subagents',
+      '--no-read-memories',
+      '--web-search',
+      'disabled',
+      ...[
+        'apps',
+        'browser_use',
+        'computer_use',
+        'hooks',
+        'image_generation',
+        'plugins',
+        'view_image',
+        'multi_agent_v2',
+        'skill_mcp_dependency_install',
+        'workspace_dependencies',
+        'shell_snapshot',
+        'goals',
+      ].flatMap((feature) => ['--disable', feature]),
       '-c',
       'approval_policy="never"',
       '-c',
-      'sandbox_workspace_write.network_access=false',
+      'default_permissions="workspace-write"',
       '-c',
-      'sandbox_workspace_write.writable_roots=[]',
+      'permissions.workspace-write.network.enabled=false',
+      '-c',
+      `permissions.workspace-write.filesystem={":minimal"="read",":workspace_roots"="write",${readPaths.map((p) => `${JSON.stringify(p)}="read"`).join(',')}}`,
+      '-c',
+      'shell_environment_policy.set.TMPDIR="/tmp/lictor-workspace/home"',
       '--output-schema',
       join(stateDirOf(statePath), 'result-schema.json'),
       '-o',
