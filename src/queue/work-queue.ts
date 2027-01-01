@@ -15,6 +15,7 @@ import {
 } from '../github/grant.ts';
 import { type IntakeDecision, IntakeDecisionSchema } from '../intake-decision.ts';
 import { NotificationThread, subjectRef } from '../notifications/thread.ts';
+import type { AutomationPolicy } from '../policy.ts';
 import { processAlive } from '../process-liveness.ts';
 import {
   type ContextRef,
@@ -2612,12 +2613,11 @@ const makeWorkQueue = Effect.gen(function* () {
   const maintenance = (
     completedBefore: number,
     failedBefore: number,
-    heldBefore = Date.now(),
+    now: number,
     approvalExpiryMs?: number,
     historyBefore = completedBefore,
   ) =>
     attempt('maintain queue', () => {
-      const now = Date.now();
       // `expired` keeps this apart from a policy refusal and from an
       // execution failure — expiry is decided here, not by the claim (see
       // `claimFor`).
@@ -2643,7 +2643,7 @@ const makeWorkQueue = Effect.gen(function* () {
       // ! transaction the rest of this sweep does not need — past the update
       // ! the rows no longer match the predicate the insert selects on.
       const expired = database.transaction(() => {
-        insertOutboxFromJobs('expired', expiredWhere, [expiryWindow, heldBefore], now);
+        insertOutboxFromJobs('expired', expiredWhere, [expiryWindow, now], now);
         return database
           .query(
             `UPDATE jobs
@@ -2651,7 +2651,7 @@ const makeWorkQueue = Effect.gen(function* () {
                  hold_expires_at = NULL, last_error = 'approval expired'
              WHERE ${expiredWhere}`,
           )
-          .run(now, now, expiryWindow, heldBefore).changes;
+          .run(now, now, expiryWindow, now).changes;
       })();
       // The same shape one step later in the lifecycle: a question nobody
       // answered. No window argument and no fallback, unlike the hold above:
@@ -2664,10 +2664,10 @@ const makeWorkQueue = Effect.gen(function* () {
       // `expired` is worded for an approval that never came, and this row was
       // waiting on the person it is about to tell that.
       const unanswered = database.transaction(() => {
-        insertOutboxFromJobs('unanswered', unansweredWhere, [heldBefore], now);
+        insertOutboxFromJobs('unanswered', unansweredWhere, [now], now);
         return database
           .query(`UPDATE jobs SET ${UNANSWERED_SET} WHERE ${unansweredWhere}`)
-          .run(now, now, heldBefore).changes;
+          .run(now, now, now).changes;
       })();
       database
         .query(
@@ -3623,6 +3623,16 @@ const makeWorkQueue = Effect.gen(function* () {
     recoverStale,
     counts,
     maintenance,
+    maintenanceFor: (policy: AutomationPolicy) =>
+      Effect.flatMap(Clock.currentTimeMillis, (now) =>
+        maintenance(
+          now - policy.completedRetentionDays * 86_400_000,
+          now - policy.failedRetentionDays * 86_400_000,
+          now,
+          policy.approvalExpiryMs,
+          now - (policy.historyDays ?? 30) * 86_400_000,
+        ),
+      ),
     recordAudit,
     auditLog,
     auditFor,

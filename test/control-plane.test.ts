@@ -4,6 +4,7 @@ import { rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Effect, Layer, Redacted } from 'effect';
 import { HttpClient, HttpClientResponse } from 'effect/http';
+import { TestClock } from 'effect/testing';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { ControlPlane, type ControlRequest, ControlServer } from '../src/control/control-plane.ts';
 import { GitHubClient } from '../src/github/client.ts';
@@ -95,6 +96,27 @@ const call = (path: string, request: ControlRequest) =>
   });
 
 describe('local control plane', () => {
+  it('prunes undated approval holds using the configured window and the command clock', async () => {
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const queue = yield* WorkQueue;
+        const prune = (yield* ControlPlane).execute({ command: 'prune' });
+        const { jobId } = yield* queue.enqueue(work);
+        yield* TestClock.adjust('2 hours');
+        const at = yield* prune;
+        yield* TestClock.adjust(1);
+        const after = yield* prune;
+        return { at, after, job: yield* queue.job(jobId) };
+      }).pipe(
+        Effect.provide(planeUnder('[limits]\napprovalExpiryHours = 2', '/tmp/lictor-prune.sock')),
+        Effect.provide(TestClock.layer()),
+      ),
+    );
+    expect(result.at).toMatchObject({ expired: 0 });
+    expect(result.after).toMatchObject({ expired: 1 });
+    expect(result.job).toMatchObject({ outcome: 'expired', updatedAt: 7_200_001 });
+  });
+
   it('fences operator actions and reconciles a lost comment receipt', async () => {
     const cfg = Layer.succeed(
       LictorConfig,

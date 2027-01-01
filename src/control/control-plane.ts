@@ -397,16 +397,8 @@ const makeControlPlane = Effect.gen(function* () {
             });
           return policy.forRepository(repository);
         }
-        case 'prune': {
-          const now = yield* Clock.currentTimeMillis;
-          return yield* queue.maintenance(
-            now - policy.completedRetentionDays * 86_400_000,
-            now - policy.failedRetentionDays * 86_400_000,
-            now,
-            policy.approvalExpiryMs,
-            now - (policy.historyDays ?? 30) * 86_400_000,
-          );
-        }
+        case 'prune':
+          return yield* queue.maintenanceFor(policy);
         case 'backup': {
           const destination = args[0];
           if (destination === undefined) {

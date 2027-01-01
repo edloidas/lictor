@@ -1,5 +1,5 @@
 import { BunHttpServer, BunRuntime } from '@effect/platform-bun';
-import { Cause, Clock, Effect, Layer } from 'effect';
+import { Cause, Effect, Layer } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { LictorConfig, legacyStateConflict, port } from './config.ts';
 import { AgentListener } from './control/agent-listener.ts';
@@ -212,31 +212,22 @@ const Application = Layer.merge(
         Effect.forever(
           Effect.gen(function* () {
             yield* Effect.sleep('1 hour');
-            const now = yield* Clock.currentTimeMillis;
             // A failed pass costs one cadence; killing the loop leaks every later
             // orphan until restart. Logged, not supervised.
-            yield* queue
-              .maintenance(
-                now - policy.completedRetentionDays * 86_400_000,
-                now - policy.failedRetentionDays * 86_400_000,
-                now,
-                policy.approvalExpiryMs,
-                now - (policy.historyDays ?? 30) * 86_400_000,
-              )
-              .pipe(
-                // Interrupt-only means shutdown, as in `sweepSessions`; described
-                // because `QueueError` has no message, operation name beside it.
-                Effect.catchCause((cause) =>
-                  Cause.hasInterruptsOnly(cause)
-                    ? Effect.void
-                    : Effect.logError('Queue maintenance failed').pipe(
-                        Effect.annotateLogs({
-                          error: describeCause(cause),
-                          operation: failureOperation(cause) ?? 'unknown',
-                        }),
-                      ),
-                ),
-              );
+            yield* queue.maintenanceFor(policy).pipe(
+              // Interrupt-only means shutdown, as in `sweepSessions`; described
+              // because `QueueError` has no message, operation name beside it.
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.void
+                  : Effect.logError('Queue maintenance failed').pipe(
+                      Effect.annotateLogs({
+                        error: describeCause(cause),
+                        operation: failureOperation(cause) ?? 'unknown',
+                      }),
+                    ),
+              ),
+            );
             yield* sweepSessions;
           }),
         ),

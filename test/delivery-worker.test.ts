@@ -230,6 +230,88 @@ const run = (
 };
 
 describe('DeliveryWorker', () => {
+  it.each(['approval', 'automatic'])(
+    'applies the %s policy through maintenance',
+    async (execution) => {
+      const policy = `[defaults]
+execution = "${execution}"
+[limits]
+approvalExpiryHours = 6
+[repositories]
+allow = ["edloidas/lictor"]`;
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const queue = yield* WorkQueue;
+          const sweep = queue.maintenanceFor(yield* Policy);
+          yield* queue.receiveDelivery({
+            id: 'delivery-1',
+            event: 'notification',
+            body,
+            source: 'notification',
+          });
+          yield* TestClock.adjust('1 hour');
+          const enqueuedAt = yield* Clock.currentTimeMillis;
+          yield* (yield* DeliveryWorker).runOnce;
+          const job = yield* queue.job(1);
+          if (!job) throw new Error('Expected the delivery to enqueue a job');
+          const deadline = enqueuedAt + 6 * 60 * 60 * 1000;
+          yield* TestClock.setTime(deadline - 1);
+          const before = yield* sweep;
+          yield* TestClock.adjust(1);
+          const at = yield* sweep;
+          const pending = yield* queue.job(job.id);
+          yield* TestClock.adjust(1);
+          const after = yield* sweep;
+          yield* TestClock.adjust(1);
+          const again = yield* sweep;
+          return {
+            job,
+            enqueuedAt,
+            deadline,
+            pending,
+            expired: [before.expired, at.expired, after.expired, again.expired],
+            final: yield* queue.job(job.id),
+            messages: yield* queue.outboxFor(job.id),
+          };
+        }).pipe(
+          Effect.provide(Logger.layer([])),
+          Effect.provide(
+            services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), [], {
+              requests: [],
+              policy,
+            }),
+          ),
+          Effect.provide(TestClock.layer()),
+        ),
+      );
+      expect(result.job.createdAt).toBe(result.enqueuedAt);
+      expect(result.pending?.status).toBe('pending');
+      if (execution === 'automatic') {
+        expect(result.job.work.approvalRequired).toBeUndefined();
+        expect(result.job.holdExpiresAt).toBeUndefined();
+        expect(result.expired).toEqual([0, 0, 0, 0]);
+        expect(result.final?.status).toBe('pending');
+        expect(result.messages).toHaveLength(0);
+        return;
+      }
+      expect(result.job.work.approvalRequired).toBe(true);
+      expect(result.job.holdExpiresAt).toBe(result.deadline);
+      expect(result.expired).toEqual([0, 0, 1, 0]);
+      expect(result.final).toMatchObject({
+        status: 'failed',
+        outcome: 'expired',
+        updatedAt: result.deadline + 1,
+        attempts: 0,
+      });
+      expect(result.messages).toHaveLength(1);
+      expect(result.messages[0]).toMatchObject({
+        outcome: 'expired',
+        createdAt: result.deadline + 1,
+        availableAt: result.deadline + 1,
+      });
+    },
+  );
+
   // Qualification can outlast the lease, and the sweep reads only the row. The
   // threshold sits between the claim-time lease and the one heartbeat renews,
   // so a worker that never renews is reclaimed out from under itself here.
