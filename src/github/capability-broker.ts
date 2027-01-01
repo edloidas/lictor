@@ -1174,21 +1174,15 @@ const makeCapabilityBroker = Effect.gen(function* () {
 
   const handleMcp = (
     jobId: number,
-    attemptOrRequest: number | unknown,
-    workerOrRequest?: string | unknown,
-    sessionRequest?: {
+    attemptNumber: number,
+    workerId: string,
+    request: {
       readonly jsonrpc: '2.0';
       readonly id: string | number;
       readonly method: string;
       readonly params?: Readonly<Record<string, unknown>>;
     },
   ) => {
-    const request = (sessionRequest ?? workerOrRequest ?? attemptOrRequest) as {
-      readonly jsonrpc: '2.0';
-      readonly id: string | number;
-      readonly method: string;
-      readonly params?: Readonly<Record<string, unknown>>;
-    };
     if (request.method === 'initialize') {
       return Effect.succeed({
         jsonrpc: '2.0' as const,
@@ -1243,13 +1237,7 @@ const makeCapabilityBroker = Effect.gen(function* () {
           mintGrant(repo, job.work, yield* Clock.currentTimeMillis),
         );
         return yield* Effect.match(
-          queue.followUp(
-            jobId,
-            Number(attemptOrRequest),
-            String(workerOrRequest),
-            grant,
-            request.params?.arguments,
-          ),
+          queue.followUp(jobId, attemptNumber, workerId, grant, request.params?.arguments),
           {
             onFailure: () => denied,
             onSuccess: (id) => ({
@@ -1274,8 +1262,8 @@ const makeCapabilityBroker = Effect.gen(function* () {
     return Effect.match(
       callTool({
         jobId,
-        attemptNumber: Number(attemptOrRequest),
-        workerId: String(workerOrRequest),
+        attemptNumber,
+        workerId,
         name: name as BrokerTool,
         input,
       }),

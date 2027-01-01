@@ -177,40 +177,41 @@ const run = <A, E>(
   );
 
 describe('CapabilityBroker', () => {
-  it('exposes MCP-compatible tool discovery bound to a job session', async () => {
+  const claimSession = Effect.gen(function* () {
+    const queue = yield* WorkQueue;
+    yield* queue.enqueue(work);
+    const job = yield* queue.claim;
+    if (job?.workerId === undefined) throw new Error('Expected a claimed job');
+    return { jobId: job.id, attemptNumber: job.attempts, workerId: job.workerId };
+  });
+
+  const listTools = ({ jobId, attemptNumber, workerId }: Effect.Success<typeof claimSession>) =>
+    Effect.gen(function* () {
+      const broker = yield* CapabilityBroker;
+      const response = yield* broker.handleMcp(jobId, attemptNumber, workerId, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+      });
+      if (!('result' in response) || !('tools' in response.result))
+        throw new Error('tools/list failed');
+      return response.result.tools as readonly AdvertisedTool[];
+    });
+
+  const toolNamesFor = (session: Effect.Success<typeof claimSession>) =>
+    Effect.map(listTools(session), (tools) => tools.map((tool) => tool.name));
+
+  it('advertises get_issue under a read-only policy', async () => {
     const result = await run(
-      Effect.gen(function* () {
-        const broker = yield* CapabilityBroker;
-        const queue = yield* WorkQueue;
-        const enqueued = yield* queue.enqueue(work);
-        yield* queue.claim;
-        return yield* broker.handleMcp(enqueued.jobId, work, {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'tools/list',
-        });
-      }),
+      Effect.flatMap(claimSession, toolNamesFor),
       '[defaults.capabilities]\nread = true',
     );
-    expect(JSON.stringify(result.value)).toContain('get_issue');
+    expect(result.value).toContain('get_issue');
   });
 
   it('hides tools a repository policy denies from discovery', async () => {
     const result = await run(
-      Effect.gen(function* () {
-        const broker = yield* CapabilityBroker;
-        const queue = yield* WorkQueue;
-        const enqueued = yield* queue.enqueue(work);
-        yield* queue.claim;
-        const response = yield* broker.handleMcp(enqueued.jobId, work, {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'tools/list',
-        });
-        if (!('result' in response) || !('tools' in response.result))
-          throw new Error('tools/list failed');
-        return response.result.tools.map((tool: { readonly name: string }) => tool.name);
-      }),
+      Effect.flatMap(claimSession, toolNamesFor),
       '[defaults.capabilities]\nread = true\ncomment = true',
     );
     expect(result.value).toContain('get_issue');
@@ -248,28 +249,10 @@ describe('CapabilityBroker', () => {
   const claimedWithGrant = (grant: Grant) =>
     Effect.gen(function* () {
       const queue = yield* WorkQueue;
-      const enqueued = yield* queue.enqueue(work);
-      const claimed = yield* queue.claim;
-      const attemptNumber = claimed?.attempts ?? 1;
-      const workerId = claimed?.workerId ?? '';
-      // Asserted here rather than left to the caller: a claim that did not take,
-      // or a record that did not write, otherwise surfaces two tests later as a
-      // missing tool — which reads as the rule under test having held.
-      expect(yield* queue.recordGrant(enqueued.jobId, attemptNumber, workerId, grant)).toBe(true);
-      return { jobId: enqueued.jobId, attemptNumber, workerId };
-    });
-
-  const toolNamesFor = (jobId: number) =>
-    Effect.gen(function* () {
-      const broker = yield* CapabilityBroker;
-      const response = yield* broker.handleMcp(jobId, work, {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/list',
-      });
-      if (!('result' in response) || !('tools' in response.result))
-        throw new Error('tools/list failed');
-      return response.result.tools.map((tool: { readonly name: string }) => tool.name);
+      const session = yield* claimSession;
+      const { jobId, attemptNumber, workerId } = session;
+      expect(yield* queue.recordGrant(jobId, attemptNumber, workerId, grant)).toBe(true);
+      return session;
     });
 
   // ! The rule the record exists for. Policy edited after the job was admitted
@@ -277,7 +260,7 @@ describe('CapabilityBroker', () => {
   // ! restart under a loosened policy still runs at the width it was accepted at.
   it('does not let policy widened after the mint raise the stored ceiling', async () => {
     const result = await run(
-      Effect.flatMap(claimedWithGrant(storedGrant({})), ({ jobId }) => toolNamesFor(jobId)),
+      Effect.flatMap(claimedWithGrant(storedGrant({})), toolNamesFor),
       '[defaults.capabilities]\nread = true\ncomment = true\nissues = true',
     );
 
@@ -288,9 +271,7 @@ describe('CapabilityBroker', () => {
 
   it('applies a policy tightened after the mint straight away', async () => {
     const result = await run(
-      Effect.flatMap(claimedWithGrant(storedGrant({ comment: true })), ({ jobId }) =>
-        toolNamesFor(jobId),
-      ),
+      Effect.flatMap(claimedWithGrant(storedGrant({ comment: true })), toolNamesFor),
       '[defaults.capabilities]\nread = true',
     );
 
@@ -322,34 +303,19 @@ describe('CapabilityBroker', () => {
   it('exposes no tools to discovery without an active job session', async () => {
     const result = await run(
       Effect.gen(function* () {
-        const broker = yield* CapabilityBroker;
-        return yield* broker.handleMcp(13, work, {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'tools/list',
-        });
+        const session = yield* claimSession;
+        const queue = yield* WorkQueue;
+        yield* queue.cancel(session.jobId);
+        return yield* listTools(session);
       }),
       '[defaults.capabilities]\nread = true',
     );
-    expect(result.value).toMatchObject({ result: { tools: [] } });
+    expect(result.value).toEqual([]);
   });
 
   const advertisedTools = async () => {
     const result = await run(
-      Effect.gen(function* () {
-        const broker = yield* CapabilityBroker;
-        const queue = yield* WorkQueue;
-        const enqueued = yield* queue.enqueue(work);
-        yield* queue.claim;
-        const response = yield* broker.handleMcp(enqueued.jobId, work, {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'tools/list',
-        });
-        if (!('result' in response) || !('tools' in response.result))
-          throw new Error('tools/list failed');
-        return response.result.tools as readonly AdvertisedTool[];
-      }),
+      Effect.flatMap(claimSession, listTools),
       '[defaults.capabilities]\nread = true\ncomment = true\nissues = true\nbranches = true\npullRequests = true\nreview = true\nmerge = true',
     );
     return result.value;
@@ -526,7 +492,8 @@ describe('CapabilityBroker', () => {
     const result = await run(
       Effect.gen(function* () {
         const broker = yield* CapabilityBroker;
-        return yield* broker.handleMcp(13, {
+        const { jobId, attemptNumber, workerId } = yield* claimSession;
+        return yield* broker.handleMcp(jobId, attemptNumber, workerId, {
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
@@ -535,6 +502,48 @@ describe('CapabilityBroker', () => {
       '[defaults.capabilities]\nread = true',
     );
     expect(result.value).toMatchObject({ result: { serverInfo: { name: 'lictor' } } });
+  });
+
+  it.each([
+    ['unknown method', 'unknown', 'get_issue', -32601, 'Method not found'],
+    ['unknown tool', 'tools/call', 'unknown', -32602, 'Unknown tool'],
+    ['denied tool', 'tools/call', 'create_comment', -32000, 'CAPABILITY_DENIED'],
+  ] as const)('reports the MCP error for %s', async (_, method, name, code, message) => {
+    const result = await run(
+      Effect.gen(function* () {
+        const broker = yield* CapabilityBroker;
+        const { jobId, attemptNumber, workerId } = yield* claimSession;
+        return yield* broker.handleMcp(jobId, attemptNumber, workerId, {
+          jsonrpc: '2.0',
+          id: 'request',
+          method,
+          params: { name, arguments: { number: 13, body: 'hi' } },
+        });
+      }),
+      '[defaults.capabilities]\nread = true',
+    );
+    expect(result.value).toEqual({ jsonrpc: '2.0', id: 'request', error: { code, message } });
+    expect(result.requests).toEqual([]);
+  });
+
+  it('rejects an MCP call from another worker on the same attempt', async () => {
+    const result = await run(
+      Effect.gen(function* () {
+        const broker = yield* CapabilityBroker;
+        const { jobId, attemptNumber, workerId } = yield* claimSession;
+        return yield* broker.handleMcp(jobId, attemptNumber, `${workerId}-other`, {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'get_issue', arguments: { number: 13 } },
+        });
+      }),
+      '[defaults.capabilities]\nread = true',
+    );
+    expect(result.value).toMatchObject({
+      error: { code: -32000, message: 'CAPABILITY_ATTEMPT_STALE' },
+    });
+    expect(result.requests).toEqual([]);
   });
 
   it('rejects capability calls after the durable job is canceled', async () => {
@@ -1366,20 +1375,7 @@ describe('CapabilityBroker', () => {
 
   it('hides the review tools where policy withholds the capability', async () => {
     const result = await run(
-      Effect.gen(function* () {
-        const broker = yield* CapabilityBroker;
-        const queue = yield* WorkQueue;
-        const enqueued = yield* queue.enqueue(work);
-        yield* queue.claim;
-        const response = yield* broker.handleMcp(enqueued.jobId, work, {
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'tools/list',
-        });
-        if (!('result' in response) || !('tools' in response.result))
-          throw new Error('tools/list failed');
-        return response.result.tools.map((tool: { readonly name: string }) => tool.name);
-      }),
+      Effect.flatMap(claimSession, toolNamesFor),
       '[defaults.capabilities]\nread = true\npullRequests = true',
     );
 
