@@ -146,7 +146,7 @@ indistinguishable from a revoked token.
   `landed` with a receipt, 4xx or a GraphQL error envelope `refused`, anything
   else `unresolved`, because a 5xx or a dropped connection may follow a write
   that applied. The claim, not the requeue paths, holds a job whose earlier
-  attempt left an `append`-class row unsettled: one hook covers retry,
+  attempt left an unsettled append or forced branch update. One hook covers retry,
   `recoverStale`, takeover and a resumed question. It holds through
   `approvalRequired`, after the budget check, and `job.approve` or `job.retry`
   releases the rows it held on

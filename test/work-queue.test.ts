@@ -4202,7 +4202,52 @@ describe('WorkQueue operations', () => {
     expect(result.held?.work.approvalRequired).toBe(true);
   });
 
-  it('runs again past settled appends and unsettled state-class writes', async () => {
+  it('holds a forced update lost across restart until approval, then guards the next stale attempt', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'lictor-queue-'));
+    const path = join(directory, 'queue.sqlite');
+    const boot = <A, E>(effect: Effect.Effect<A, E, WorkQueue>) =>
+      Effect.runPromise(Effect.scoped(Effect.provide(effect, queueLayer(path))));
+    const move = (queue: typeof WorkQueue.Service, jobId: number, attemptNumber: number) =>
+      queue.recordIntent({
+        jobId,
+        attemptNumber,
+        tool: 'update_branch',
+        operationClass: 'state',
+        input: '{"force":true,"ref":"heads/topic"}',
+      });
+    try {
+      const jobId = await boot(
+        Effect.gen(function* () {
+          const queue = yield* WorkQueue;
+          const { jobId } = yield* queue.enqueue(work('forced'));
+          const first = yield* queue.claim;
+          yield* move(queue, jobId, first?.attempts ?? -1);
+          return jobId;
+        }),
+      );
+      await boot(
+        Effect.gen(function* () {
+          const queue = yield* WorkQueue;
+          expect(yield* queue.claim).toBeUndefined();
+          expect((yield* queue.job(jobId))?.work.approvalRequired).toBe(true);
+          expect(yield* queue.approve(jobId)).toBe(true);
+          const second = yield* queue.claim;
+          expect(second?.attempts).toBe(2);
+          yield* move(queue, jobId, second?.attempts ?? -1);
+          yield* queue.recoverStale((second?.leaseExpiresAt ?? 0) + 1);
+          expect(yield* queue.claim).toBeUndefined();
+          expect((yield* queue.job(jobId))?.work.approvalRequired).toBe(true);
+          const operations = yield* queue.operationsFor(jobId);
+          expect(operations[0]?.releasedAt).toBeNumber();
+          expect(operations[1]?.releasedAt).toBeUndefined();
+        }),
+      );
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('runs again past settled appends and ordinary branch updates', async () => {
     const result = await run(
       Effect.gen(function* () {
         const queue = yield* WorkQueue;

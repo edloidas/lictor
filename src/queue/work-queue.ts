@@ -303,15 +303,21 @@ const jsonOrText = (stored: string): unknown => {
   }
 };
 
-/** An unsettled append no operator has released. Goes in a `WHERE` on `jobs`. */
-const UNSETTLED_APPEND_WHERE = `EXISTS (
+/** A forced move can overwrite intervening commits. Hold unreadable intents for inspection. */
+const UNSETTLED_WRITE_WHERE = `EXISTS (
                    SELECT 1 FROM operations
-                   WHERE operations.job_id = jobs.id AND operations.class = 'append'
+                   WHERE operations.job_id = jobs.id
                      AND operations.state IN ('sent', 'unresolved')
                      AND operations.released_at IS NULL
+                     AND (operations.class = 'append' OR (
+                       operations.tool = 'update_branch' AND
+                       CASE WHEN json_valid(input)
+                         THEN COALESCE(json_type(input, '$.force'), 'false') <> 'false'
+                         ELSE 1 END
+                     ))
                  )`;
 
-const UNSETTLED_HOLD_REASON = 'held: an earlier attempt left an append whose outcome is unknown';
+const UNSETTLED_HOLD_REASON = 'held: an earlier attempt left a write whose outcome is unknown';
 
 export type QueuedJob = {
   readonly id: number;
@@ -2018,7 +2024,7 @@ const makeWorkQueue = Effect.gen(function* () {
               // than waits on an operator for a run it could never have.
               if (
                 database
-                  .query(`SELECT 1 FROM jobs WHERE id = ? AND ${UNSETTLED_APPEND_WHERE}`)
+                  .query(`SELECT 1 FROM jobs WHERE id = ? AND ${UNSETTLED_WRITE_WHERE}`)
                   .get(row.id) !== null
               ) {
                 database
