@@ -1224,9 +1224,9 @@ echo '${completedResult}' > "$2"
       Effect.gen(function* () {
         const queue = yield* WorkQueue;
         const agent = yield* AgentExecutor;
-        const run = (job: number, read = true) =>
+        const run = (job: number, read = true, manual = false) =>
           agent.execute(
-            { ...work, answerUrl },
+            { ...work, answerUrl, ...(manual ? {} : { answerRevision: answer.revision }) },
             '/tmp/lictor-workspace',
             1000,
             job,
@@ -1243,6 +1243,7 @@ echo '${completedResult}' > "$2"
         );
         yield* run(7);
         yield* run(7, false);
+        yield* run(7, true, true);
         yield* run(8);
         yield* run(9);
         yield* queue.rememberMessages(work.repository, 17, [{ ...answer, text: 'edited' }], 7);
@@ -1252,7 +1253,7 @@ echo '${completedResult}' > "$2"
       'codex',
       databasePath,
     );
-    expect(inputs).toHaveLength(5);
+    expect(inputs).toHaveLength(6);
     expect(metadataOf(inputs[0] ?? '')).toMatchObject({ answerUrl, answerText: answer.text });
     for (const prompt of inputs.slice(1)) {
       expect(metadataOf(prompt)).not.toHaveProperty('answerText');

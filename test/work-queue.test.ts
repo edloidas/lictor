@@ -474,7 +474,11 @@ describe('WorkQueue', () => {
     const result = await run(
       Effect.gen(function* () {
         const queue = yield* WorkQueue;
-        const { jobId } = yield* queue.enqueue(work('asked'));
+        const { jobId } = yield* queue.enqueue({
+          ...work('asked'),
+          answerUrl: 'https://github.com/edloidas/lictor/issues/17#issuecomment-9',
+          answerRevision: '2026-08-21T10:00:00Z',
+        });
         const claimed = yield* queue.claim;
         yield* queue.park({
           jobId,
@@ -512,9 +516,7 @@ describe('WorkQueue', () => {
     expect(result.answered?.work.answerUrl).toBe(
       'https://github.com/edloidas/lictor/issues/17#issuecomment-9',
     );
-    // The only field an answer writes. Everything authority derives from is the
-    // asking turn's, or resuming would grant more than the question was asked
-    // under.
+    expect(result.answered?.work.answerRevision).toBeUndefined();
     expect(result.answered?.work.sender).toBe('edloidas');
     expect(result.answered?.work.reasons).toEqual(['assigned']);
     expect(result.claimedAfter?.id).toBe(result.jobId);

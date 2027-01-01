@@ -950,6 +950,7 @@ allow = ["edloidas/lictor"]`;
         return;
       }
       expect(reply?.jobId).toBe(result.jobId);
+      expect(result.job?.work.answerRevision).toBe(reply?.revision);
       // One job, not two: the reply resumed the row that asked.
       expect(result.jobs).toHaveLength(1);
       expect(result.job?.questionId).toBeUndefined();

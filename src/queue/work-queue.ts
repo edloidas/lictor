@@ -1860,13 +1860,20 @@ const makeWorkQueue = Effect.gen(function* () {
   const history = (filter: typeof HistoryFilter.Type) =>
     attempt('search history', () => search(database, filter));
 
-  const recordedAnswer = (job: number, repository: string, number: number, url: string) =>
+  const recordedAnswer = (job: number, work: WorkItem) =>
     attempt('read recorded answer', () => {
+      if (!work.answerUrl || !work.answerRevision) return;
       const matches = database
-        .query<{ text: string; clipped: number }, [number, string, number, string]>(
-          'SELECT text, clipped FROM messages WHERE job = ? AND repository = ? AND number = ? AND url = ? LIMIT 2',
+        .query<{ text: string; clipped: number }, [number, string, number, string, string]>(
+          'SELECT text, clipped FROM messages WHERE job = ? AND repository = ? AND number = ? AND url = ? AND revision = ? LIMIT 2',
         )
-        .all(job, repository.toLowerCase(), number, url);
+        .all(
+          job,
+          work.repository.toLowerCase(),
+          work.subject.number,
+          work.answerUrl,
+          work.answerRevision,
+        );
       return matches.length === 1 && matches[0]?.clipped === 0 ? matches[0].text : undefined;
     });
   const enqueue = (
@@ -2411,7 +2418,7 @@ const makeWorkQueue = Effect.gen(function* () {
    * ! nothing. `ready_at` resets for the reason `approve` resets it — time
    * ! spent waiting on a person must not age the job out on its next claim.
    *
-   * Only `answerUrl` enters the payload. Leaving `sender`, `reasons` and
+   * Only the answer reference enters the payload. Leaving `sender`, `reasons` and
    * `continuation` alone is what keeps an answer from widening the authority
    * of the turn that asked.
    */
@@ -2429,6 +2436,11 @@ const makeWorkQueue = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       return yield* attempt('answer question', () =>
         database.transaction(() => {
+          const records = input.history?.records;
+          const revision =
+            records?.length === 1 && records[0]?.url === input.answerUrl
+              ? records[0].revision
+              : null;
           const changed =
             database
               .query(
@@ -2436,12 +2448,12 @@ const makeWorkQueue = Effect.gen(function* () {
                  SET question_id = NULL, question_answerers = NULL, question_asked_at = NULL,
                      hold_expires_at = NULL,
                      ready_at = ?, available_at = ?, last_error = NULL, updated_at = ?,
-                     payload = json_set(payload, '$.answerUrl', ?)
+                     payload = json_patch(payload, json_object('answerUrl', ?, 'answerRevision', ?))
                  WHERE id = ? AND status = 'pending' AND question_id = ? AND json_valid(payload)
                    AND (hold_expires_at IS NULL OR hold_expires_at >= ?)`,
               )
-              .run(now, now, now, input.answerUrl, input.jobId, input.questionId, now).changes ===
-            1;
+              .run(now, now, now, input.answerUrl, revision, input.jobId, input.questionId, now)
+              .changes === 1;
           if (changed && input.history)
             remember(
               database,
