@@ -53,8 +53,11 @@ jobs:
         run: bunx biome check .
 
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os == 'macos-latest' && 'Socket tests (macOS)' || 'Test' }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     needs: check
     steps:
       - name: Checkout
@@ -81,7 +84,12 @@ jobs:
       # The suite stubs GitHub end to end, so this job needs no secrets and no
       # network. A test that starts needing either is a test to rewrite.
       - name: Test
+        if: runner.os == 'Linux'
         run: bun run test:ci
+
+      - name: Test Unix sockets with the default macOS temporary directory
+        if: runner.os == 'macOS'
+        run: bun test test/agent-listener.test.ts test/mcp-client.test.ts test/control-plane.test.ts
 
   audit:
     name: Audit

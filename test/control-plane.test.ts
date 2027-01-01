@@ -1,7 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'bun:test';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Effect, Layer, Redacted } from 'effect';
 import { HttpClient, HttpClientResponse } from 'effect/http';
@@ -13,6 +12,7 @@ import { CredentialHealth } from '../src/github/credential-health.ts';
 import { Policy, parsePolicy } from '../src/policy.ts';
 import { QueueError, WorkQueue } from '../src/queue/work-queue.ts';
 import type { WorkItem } from '../src/work-item.ts';
+import { socketDirectory } from './socket-directory.ts';
 
 const work: WorkItem = {
   deliveryId: 'control-delivery',
@@ -275,7 +275,7 @@ describe('local control plane', () => {
     );
   });
   it('serves state-checked commands over an owner-only Unix socket', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'lictor-control-'));
+    const directory = socketDirectory();
     const socketPath = join(directory, 'lictor.sock');
     const databasePath = join(directory, 'lictor.sqlite');
     const ConfigLive = Layer.succeed(
@@ -596,7 +596,7 @@ describe('local control plane', () => {
   });
 
   it('tells an undecodable job apart from a pruned or never-issued one', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'lictor-control-'));
+    const directory = socketDirectory();
     const path = join(directory, 'queue.sqlite');
     const ConfigLive = Layer.succeed(
       LictorConfig,
