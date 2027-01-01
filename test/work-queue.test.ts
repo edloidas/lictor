@@ -282,6 +282,30 @@ describe('WorkQueue', () => {
     expect(result.counts.failed).toBe(0);
   });
 
+  it('sweeps only thread windows that ended before the supplied maintenance time', async () => {
+    const result = await run(
+      Effect.gen(function* () {
+        const queue = yield* WorkQueue;
+        const now = yield* Clock.currentTimeMillis;
+        for (const number of [17, 18]) {
+          yield* queue.markLive({
+            repository: 'edloidas/lictor',
+            subjectKind: 'issue',
+            subjectNumber: number,
+            expiresAt: now + number,
+          });
+        }
+        // Keep the reader before both deadlines so only deletion can make a thread disappear.
+        yield* queue.maintenance(0, 0, now + 18);
+        return [
+          yield* queue.livenessFor('edloidas/lictor', 'issue', 17),
+          yield* queue.livenessFor('edloidas/lictor', 'issue', 18),
+        ];
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+    expect(result).toEqual([false, true]);
+  });
+
   it('expires an unapproved job to its own outcome without spending an attempt', async () => {
     const result = await run(
       Effect.gen(function* () {
@@ -3655,11 +3679,15 @@ describe('WorkQueue', () => {
             yield* queue.enqueue(work('delivery-prune'));
             const job = yield* queue.claim;
             yield* queue.complete(job?.id ?? -1, job?.attempts ?? -1, 'done');
-            const report = yield* queue.maintenance(Date.now() + 1, Date.now() + 1);
-            return { report, counts: yield* queue.counts };
-          }).pipe(Effect.provide(queueLayer(path))),
+            const now = yield* Clock.currentTimeMillis;
+            yield* queue.maintenance(now, now, now);
+            const at = yield* queue.counts;
+            const report = yield* queue.maintenance(now + 1, now + 1, now + 1);
+            return { at, report, counts: yield* queue.counts };
+          }).pipe(Effect.provide(queueLayer(path)), Effect.provide(TestClock.layer())),
         ),
       );
+      expect(result.at.completed).toBe(1);
       expect(result.report.completed).toBeGreaterThanOrEqual(1);
       expect(result.report.sizeBytes).toBeGreaterThan(0);
       expect(result.counts.completed).toBe(0);
@@ -4106,7 +4134,8 @@ describe('WorkQueue', () => {
             outcome: 'completed',
           });
 
-          yield* queue.maintenance(Date.now() + 1, Date.now() + 1);
+          const now = (yield* Clock.currentTimeMillis) + 1;
+          yield* queue.maintenance(now, now, now);
           return {
             pruned: yield* queue.outboxFor(first.jobId),
             kept: yield* queue.outboxFor(second.jobId),
@@ -4292,7 +4321,8 @@ describe('WorkQueue operations', () => {
         const first = yield* queue.claim;
         yield* sendComment(queue, jobId, first?.attempts ?? 1);
         yield* queue.fail(jobId, first?.attempts ?? 1, 'done', undefined, 'failed');
-        yield* queue.maintenance(Date.now() + 1, Date.now() + 1);
+        const now = (yield* Clock.currentTimeMillis) + 1;
+        yield* queue.maintenance(now, now, now);
         return yield* queue.operationsFor(jobId);
       }),
     );
@@ -4383,7 +4413,8 @@ describe('WorkQueue artifacts', () => {
             const kept = yield* queue.enqueue(work('kept-artifacts'));
             const second = yield* queue.claim;
             yield* queue.recordArtifacts(kept.jobId, second?.attempts ?? 1, [report]);
-            yield* queue.maintenance(Date.now() + 1, Date.now() + 1);
+            const now = (yield* Clock.currentTimeMillis) + 1;
+            yield* queue.maintenance(now, now, now);
             return kept.jobId;
           }).pipe(Effect.provide(queueLayer(path))),
         ),
@@ -4412,7 +4443,7 @@ describe('WorkQueue artifacts', () => {
             yield* queue.recoverStale((first?.leaseExpiresAt ?? 0) + 1);
             const second = yield* queue.claim;
             yield* queue.recordArtifacts(jobId, second?.attempts ?? 2, [refused]);
-            yield* queue.maintenance(0, 0);
+            yield* queue.maintenance(0, 0, yield* Clock.currentTimeMillis);
             return jobId;
           }).pipe(Effect.provide(queueLayer(path))),
         ),

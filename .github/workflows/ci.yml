@@ -53,10 +53,10 @@ jobs:
         run: bunx biome check .
 
   test:
-    name: ${{ matrix.os == 'macos-latest' && 'Socket tests (macOS)' || 'Test' }}
+    name: ${{ startsWith(matrix.os, 'macos-') && 'Socket tests (macOS)' || 'Test' }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     needs: check
     steps:
