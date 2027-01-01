@@ -26,8 +26,8 @@ const McpRequest = Schema.Struct({
  */
 const AgentRequest = Schema.Struct({ mcp: McpRequest });
 
-/** `sun_path` is 108 bytes including the terminator. */
-const SOCKET_PATH_MAX = 107;
+// Reserve one byte in sun_path for the terminator.
+const SOCKET_PATH_MAX = process.platform === 'darwin' ? 103 : 107;
 
 /**
  * Job ids are SQLite rowids, and an attempt number grows by at most

@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Effect, Layer, Redacted } from 'effect';
 import { LictorConfig } from '../src/config.ts';
 import { AgentListener, LONGEST_SOCKET_NAME } from '../src/control/agent-listener.ts';
 import { CapabilityBroker } from '../src/github/capability-broker.ts';
+import { socketDirectory } from './socket-directory.ts';
 
 type SeenIdentity = {
   readonly jobId: number;
@@ -121,9 +121,15 @@ const recordingBroker = (seen: SeenIdentity[], delayMs = 0) =>
     }),
   );
 
+const socketLimit = process.platform === 'darwin' ? 103 : 107;
+const paddedStateDir = (base: string, bytes: number) => {
+  const padding = bytes - Buffer.byteLength(join(base, 'é', 'agent', LONGEST_SOCKET_NAME));
+  return join(base, `é${'x'.repeat(padding)}`);
+};
+
 describe('agent listener', () => {
   it('answers capability requests and binds identity to the listener, not the request', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
+    const stateDir = socketDirectory();
     const seen: SeenIdentity[] = [];
     const ListenerLive = AgentListener.layer.pipe(
       Layer.provide(
@@ -189,7 +195,7 @@ describe('agent listener', () => {
   });
 
   it('dispatches one request per line even when the write arrives in several chunks', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
+    const stateDir = socketDirectory();
     const seen: SeenIdentity[] = [];
     const ListenerLive = AgentListener.layer.pipe(
       Layer.provide(
@@ -218,7 +224,7 @@ describe('agent listener', () => {
   });
 
   it('does not corrupt a multi-byte character split across chunks', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
+    const stateDir = socketDirectory();
     const received: string[] = [];
     const ListenerLive = AgentListener.layer.pipe(
       Layer.provide(
@@ -271,7 +277,7 @@ describe('agent listener', () => {
   });
 
   it('rejects a malformed line without reaching the broker', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
+    const stateDir = socketDirectory();
     const seen: SeenIdentity[] = [];
     const ListenerLive = AgentListener.layer.pipe(
       Layer.provide(
@@ -301,18 +307,18 @@ describe('agent listener', () => {
   });
 
   it('starts when the longest socket path is exactly at the limit', async () => {
-    const base = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
-    const longestName = LONGEST_SOCKET_NAME;
-    const padding = 107 - (base.length + 1 + '/agent/'.length + longestName.length);
-    expect(padding).toBeGreaterThan(0);
-    const stateDir = join(base, 'x'.repeat(padding));
-    // Asserted before the run: an arithmetic slip here would otherwise read as
-    // the guard correctly refusing an over-long path.
-    expect(join(stateDir, 'agent', longestName).length).toBe(107);
-
+    const base = socketDirectory();
     try {
-      const built = await Effect.runPromise(
-        Effect.flatMap(AgentListener, () => Effect.succeed('built')).pipe(
+      const stateDir = paddedStateDir(base, socketLimit);
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const listener = yield* AgentListener;
+            const { path } = yield* listener.open(999_999_999_999, 999, 'worker-a');
+            expect(Buffer.byteLength(path)).toBe(socketLimit);
+            expect(statSync(path).isSocket()).toBe(true);
+          }),
+        ).pipe(
           Effect.provide(
             AgentListener.layer.pipe(
               Layer.provide(
@@ -322,23 +328,21 @@ describe('agent listener', () => {
           ),
         ),
       );
-
-      expect(built).toBe('built');
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
   });
 
   it('clears stale sockets at startup without touching other entries or failing', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'lictor-agent-'));
-    const directory = join(stateDir, 'agent');
-    mkdirSync(join(directory, 'sub'), { recursive: true });
-    writeFileSync(join(directory, 'notes.txt'), 'keep me');
-    const stale = join(directory, 'job-1-1-deadbeefcafe.sock');
-    const orphan = Bun.listen({ unix: stale, socket: { data() {} } });
-    orphan.stop(true);
-
+    const stateDir = socketDirectory();
     try {
+      const directory = join(stateDir, 'agent');
+      mkdirSync(join(directory, 'sub'), { recursive: true });
+      writeFileSync(join(directory, 'notes.txt'), 'keep me');
+      const stale = join(directory, 'job-1-1-deadbeefcafe.sock');
+      const orphan = Bun.listen({ unix: stale, socket: { data() {} } });
+      orphan.stop(true);
+
       const built = await Effect.runPromise(
         Effect.flatMap(AgentListener, () => Effect.succeed('built')).pipe(
           Effect.provide(
@@ -361,43 +365,54 @@ describe('agent listener', () => {
   });
 
   it('starts on an over-long state directory when no agent ever runs', async () => {
-    const stateDir = join(mkdtempSync(join(tmpdir(), 'lictor-agent-')), 'x'.repeat(120));
+    const base = socketDirectory();
+    try {
+      const stateDir = paddedStateDir(base, socketLimit + 1);
 
-    const built = await Effect.runPromise(
-      Effect.flatMap(AgentListener, () => Effect.succeed('built')).pipe(
-        Effect.provide(
-          AgentListener.layer.pipe(
-            Layer.provide(
-              Layer.merge(
-                Layer.succeed(LictorConfig, config(stateDir, 'disabled')),
-                recordingBroker([]),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-
-    expect(built).toBe('built');
-  });
-
-  it('refuses to start when the state directory cannot hold a socket path', async () => {
-    const stateDir = join(mkdtempSync(join(tmpdir(), 'lictor-agent-')), 'x'.repeat(120));
-
-    const failure = await Effect.runPromise(
-      Effect.flip(
-        Effect.flatMap(AgentListener, () => Effect.void).pipe(
+      const built = await Effect.runPromise(
+        Effect.flatMap(AgentListener, () => Effect.succeed('built')).pipe(
           Effect.provide(
             AgentListener.layer.pipe(
               Layer.provide(
-                Layer.merge(Layer.succeed(LictorConfig, config(stateDir)), recordingBroker([])),
+                Layer.merge(
+                  Layer.succeed(LictorConfig, config(stateDir, 'disabled')),
+                  recordingBroker([]),
+                ),
               ),
             ),
           ),
         ),
-      ),
-    );
+      );
 
-    expect(failure).toMatchObject({ code: 'AGENT_SOCKET_PATH_TOO_LONG' });
+      expect(built).toBe('built');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to start when the state directory cannot hold a socket path', async () => {
+    const base = socketDirectory();
+    try {
+      const stateDir = paddedStateDir(base, socketLimit + 1);
+      expect(Buffer.byteLength(join(stateDir, 'agent', LONGEST_SOCKET_NAME))).toBe(socketLimit + 1);
+
+      const failure = await Effect.runPromise(
+        Effect.flip(
+          Effect.flatMap(AgentListener, () => Effect.void).pipe(
+            Effect.provide(
+              AgentListener.layer.pipe(
+                Layer.provide(
+                  Layer.merge(Layer.succeed(LictorConfig, config(stateDir)), recordingBroker([])),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(failure).toMatchObject({ code: 'AGENT_SOCKET_PATH_TOO_LONG' });
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

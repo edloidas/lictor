@@ -1,7 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { Effect, Layer, Redacted, type Scope } from 'effect';
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
@@ -17,6 +16,7 @@ import { Policy, parsePolicy } from '../src/policy.ts';
 import { WorkQueue } from '../src/queue/work-queue.ts';
 import { scheduleTick } from '../src/scheduler.ts';
 import type { WorkItem } from '../src/work-item.ts';
+import { socketDirectory } from './socket-directory.ts';
 
 const work: WorkItem = {
   deliveryId: 'delivery-124',
@@ -104,7 +104,7 @@ const session = <A, E>(
   autonomy = false,
   persistentDir?: string,
 ) => {
-  const stateDir = persistentDir ?? mkdtempSync(join(tmpdir(), 'lictor-mcp-'));
+  const stateDir = persistentDir ?? socketDirectory();
   const requests: string[] = [];
   const ConfigLive = Layer.succeed(
     LictorConfig,
@@ -338,7 +338,7 @@ it('routes follow_up through agent stdio, lease, scheduler and scoped queue', as
 });
 
 it('reopens the scheduler and matches second-page replies and CI once', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'waits-'));
+  const dir = socketDirectory();
   try {
     await session(
       () =>
