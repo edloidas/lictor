@@ -129,12 +129,11 @@ export type WorkItem = {
   readonly operatorInstruction?: string;
   readonly trigger?: TriggerRecord;
   /**
-   * Where the answer to this job's earlier question was posted. The only field
-   * an answer adds: everything authority is derived from stays as the asking
-   * turn left it, so resuming cannot grant more than the question was asked
-   * under.
+   * Resuming changes only the answer reference. Manual answers have no
+   * recorded revision, even if an earlier trigger shared the same URL.
    */
   readonly answerUrl?: string;
+  readonly answerRevision?: string;
 };
 
 export const ContextRefSchema: Schema.Codec<ContextRef> = Schema.Union([
@@ -209,4 +208,5 @@ export const WorkItemSchema: Schema.Codec<WorkItem> = Schema.Struct({
   operatorInstruction: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(8192))),
   trigger: Schema.optionalKey(TriggerRecordSchema),
   answerUrl: Schema.optionalKey(Schema.String),
+  answerRevision: Schema.optionalKey(Schema.String),
 });

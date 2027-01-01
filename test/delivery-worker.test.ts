@@ -676,6 +676,84 @@ allow = ["edloidas/lictor"]`;
     );
   });
 
+  it.each(['2026-08-21T10:00:00Z', '2026-08-21T10:01:00Z'])(
+    'lets a reply at %s past a previously queued mention at the inclusive cursor',
+    async (later) => {
+      const extra: unknown[] = [];
+      const addComment = (id: number, body: string, at: string) =>
+        extra.push({
+          ...comments[0],
+          id,
+          node_id: `IC_${id}`,
+          html_url: `${issue.html_url}#issuecomment-${id}`,
+          body,
+          created_at: at,
+          updated_at: at,
+        });
+      const reactions: string[] = [];
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const queue = yield* WorkQueue;
+            const worker = yield* DeliveryWorker;
+            const deliver = (id: string, updated_at: string) =>
+              Effect.gen(function* () {
+                yield* queue.receiveDelivery({
+                  id,
+                  event: 'notification',
+                  source: 'notification',
+                  body: JSON.stringify({ ...JSON.parse(body), updated_at }),
+                });
+                yield* worker.runOnce;
+                return (yield* queue.inspectDelivery(id))?.decision;
+              });
+            expect(yield* deliver('mention', '2026-08-21T10:00:00Z')).toEqual({
+              decision: 'queued',
+              jobId: 1,
+            });
+            addComment(98, 'earlier context', '2026-08-21T10:00:00Z');
+            expect(yield* deliver('older', '2026-08-21T10:00:00Z')).toEqual({
+              decision: 'duplicate',
+              jobId: 1,
+            });
+            addComment(100, 'please check again', later);
+            expect(yield* deliver('reply', later)).toEqual({ decision: 'queued', jobId: 2 });
+            expect((yield* queue.job(2))?.work).toMatchObject({
+              continuation: true,
+              origin: { jobId: 1 },
+              reasons: ['continued'],
+              context: { kind: 'issue_comment', id: 100 },
+            });
+            expect(yield* deliver('replay', later)).toEqual({ decision: 'duplicate', jobId: 2 });
+            expect(reactions).toHaveLength(2);
+            const next = '2026-08-21T10:02:00Z';
+            const latest = '2026-08-21T10:03:00Z';
+            addComment(101, '@adiutriel new task', next);
+            addComment(102, 'more context', latest);
+            expect(yield* deliver('both', latest)).toEqual({ decision: 'queued', jobId: 3 });
+            expect((yield* queue.job(3))?.work).toMatchObject({
+              reasons: ['mentioned'],
+              context: { kind: 'issue_comment', id: 101 },
+            });
+            expect(yield* queue.listJobs()).toHaveLength(3);
+          }).pipe(
+            Effect.provide(Logger.layer([])),
+            Effect.provide(
+              services(
+                Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }),
+                reactions,
+                {
+                  requests: [],
+                  extraComments: extra,
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+
   it.each(['assign', 'review_requested'])(
     'requires a new %s event after reopening even after cursor pruning',
     async (reason) => {
@@ -872,6 +950,7 @@ allow = ["edloidas/lictor"]`;
         return;
       }
       expect(reply?.jobId).toBe(result.jobId);
+      expect(result.job?.work.answerRevision).toBe(reply?.revision);
       // One job, not two: the reply resumed the row that asked.
       expect(result.jobs).toHaveLength(1);
       expect(result.job?.questionId).toBeUndefined();

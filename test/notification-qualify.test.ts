@@ -351,6 +351,19 @@ describe('qualifyNotification', () => {
     const cursorMs = Date.parse('2026-08-21T09:00:00Z');
     const editedAt = '2026-08-21T10:00:00Z';
 
+    it('does not order a same-second reply after a mention by the edited comment ID', async () => {
+      const result = await run(
+        qualifyWith({ deliveryId: 'delivery', thread: thread(), policy, cursorMs, live: true }),
+        [
+          graphql([{ id: 'IC_99', editor: { login: 'friend' }, lastEditedAt: editedAt }]),
+          ...issueRoutes(issue(), [edited, comment({ id: 100, body: 'earlier context' })]),
+        ],
+      );
+      const { work, laterReply } = qualified(result.exit);
+      expect(work?.sender).toBe('friend');
+      expect(laterReply).toBeUndefined();
+    });
+
     // `comment.user` is who wrote the comment; REST reports no editor, so the
     // edit is attributed only once GraphQL names who made it.
     it('attributes a mention inserted by editing to the editor', async () => {
@@ -1187,6 +1200,39 @@ describe('qualifyNotification', () => {
     ['a run nothing closes', 'write `@adiutriel do X here'],
   ])('does not read a mention glued to a backtick by %s', async (_shape, body) => {
     expect(await workFor(body)).toBeUndefined();
+  });
+
+  it('keeps an ordered same-second reply when an inline comment has an unrelated ID', async () => {
+    const result = await run(
+      qualifyWith({
+        deliveryId: 'delivery',
+        thread: thread({
+          subject: {
+            title: 'Fix the thing',
+            url: 'https://api.github.com/repos/edloidas/sandbox/pulls/12',
+            type: 'PullRequest',
+          },
+        }),
+        policy,
+        live: true,
+        cursorMs: Date.parse('2026-08-21T10:00:00Z'),
+      }),
+      [
+        [
+          '/issues/12/comments',
+          { body: [comment(), comment({ id: 100, body: 'please continue' })] },
+        ],
+        ['/pulls/12/comments', { body: [comment({ id: 501, body: 'inline context' })] }],
+        ['/pulls/12/reviews', { body: [] }],
+        [
+          '/issues/12',
+          { body: issue({ html_url: 'https://github.com/edloidas/sandbox/pull/12' }) },
+        ],
+      ],
+    );
+    const { work, laterReply } = qualified(result.exit);
+    expect(work?.context).toEqual({ kind: 'issue_comment', id: 99 });
+    expect(laterReply?.context).toEqual({ kind: 'issue_comment', id: 100 });
   });
 
   it('reads review comments for a pull request and can trigger on one', async () => {
