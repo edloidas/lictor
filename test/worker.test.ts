@@ -1501,9 +1501,13 @@ describe('Worker.runOnce', () => {
 });
 
 describe('Worker.runOnce observability', () => {
+  const warning = 'Job lacks the capability required for its response';
+  const review: WorkItem = { ...prWork, reasons: ['mentioned', 'assigned', 'review_requested'] };
+  const allowed = { ...readAndComment, review: true, pullRequests: true };
   const observe = (
     execute: (typeof AgentExecutor.Service)['execute'],
     items: readonly WorkItem[] = [work],
+    policy: PolicyOverrides = {},
   ) => {
     const logs: LogLine[] = [];
     return run(
@@ -1515,8 +1519,96 @@ describe('Worker.runOnce observability', () => {
         return { logs, counts: yield* queue.counts };
       }).pipe(Effect.provide(capture(logs))),
       execute,
+      3,
+      true,
+      undefined,
+      policy,
     );
   };
+
+  it('warns locally about the selected response without changing execution', async () => {
+    const { logs, counts } = await observe(
+      () => Effect.succeed({ status: 'completed', summary: 'done' }),
+      [{ ...work, reasons: ['mentioned', 'assigned'] }, review],
+    );
+
+    expect(counts.completed).toBe(2);
+    expect(logs.filter((line) => line.message === warning)).toMatchObject([
+      {
+        level: 'Warn',
+        annotations: {
+          job: 1,
+          repository: work.repository,
+          trigger: 'assigned',
+          missingCapability: 'pullRequests',
+        },
+      },
+      {
+        level: 'Warn',
+        annotations: {
+          job: 2,
+          repository: prWork.repository,
+          trigger: 'review_requested',
+          missingCapability: 'review',
+        },
+      },
+    ]);
+  });
+
+  it('checks both the approved ceiling and current policy before warning', async () => {
+    const logs: LogLine[] = [];
+    const repository = { execution: 'approval' as const, capabilities: allowed };
+    await run(
+      Effect.gen(function* () {
+        const queue = yield* WorkQueue;
+        const plane = yield* ControlPlane;
+        const worker = yield* Worker;
+        for (const [item, before, after] of [
+          [work, allowed, readAndComment],
+          [review, readAndComment, allowed],
+        ] as const) {
+          repository.capabilities = before;
+          const { jobId } = yield* queue.enqueue({ ...item, approvalRequired: true });
+          yield* plane.execute({ command: 'job.approve', args: [String(jobId)] });
+          repository.capabilities = after;
+          yield* worker.runOnce;
+        }
+      }).pipe(Effect.provide(capture(logs))),
+      () => Effect.succeed({ status: 'completed', summary: 'done' }),
+      3,
+      true,
+      undefined,
+      { repository },
+    );
+    expect(
+      logs
+        .filter((line) => line.message === warning)
+        .map((line) => line.annotations.missingCapability),
+    ).toEqual(['pullRequests', 'review']);
+  });
+
+  it.each([
+    ['pullRequests', work],
+    ['review', review],
+  ] as const)('stays quiet when %s permits the selected response', async (capability, item) => {
+    const { logs, counts } = await observe(
+      () => Effect.succeed({ status: 'completed', summary: 'done' }),
+      [item],
+      { repository: { capabilities: { ...readAndComment, [capability]: true } } },
+    );
+    expect(counts.completed).toBe(1);
+    expect(annotationsOf(logs, warning)).toBeUndefined();
+  });
+
+  it('does not infer requirements for a PR assignment, continuation or approved mention', async () => {
+    const { logs, counts } = await observe(
+      () => Effect.succeed({ status: 'completed', summary: 'done' }),
+      [prWork, { ...work, continuation: true }, { ...approvedWork, reasons: ['mentioned'] }],
+      { repository: { clone: 'denied', capabilities: readAndComment } },
+    );
+    expect(counts.completed).toBe(3);
+    expect(annotationsOf(logs, warning)).toBeUndefined();
+  });
 
   it('reports the status and the elapsed time of a completed job', async () => {
     const { logs } = await observe(
