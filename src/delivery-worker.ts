@@ -142,7 +142,14 @@ const processBySource: Record<
         subject === undefined
           ? []
           : yield* queue.answersTaken(thread.repository.full_name, subject.kind, subject.number);
-      const { work, answer, lastActivityAt, ignored, messages } = yield* qualifyNotification({
+      const {
+        work: primary,
+        laterReply,
+        answer,
+        lastActivityAt,
+        ignored,
+        messages,
+      } = yield* qualifyNotification({
         deliveryId: stored.id,
         thread,
         policy: {
@@ -195,7 +202,7 @@ const processBySource: Record<
           Effect.annotateLogs({
             job: parked.jobId,
             delivery: stored.id,
-            repository: work?.repository ?? thread.repository.full_name,
+            repository: thread.repository.full_name,
             answerer: answer.author,
           }),
         );
@@ -207,7 +214,7 @@ const processBySource: Record<
         ? queue.advanceNotificationCursor(thread.id, lastActivityAt)
         : Effect.void;
 
-      if (work === undefined) {
+      if (primary === undefined) {
         yield* advance;
         // A retry after the cursor moved past the trigger qualifies nothing, yet
         // its first attempt may already have queued the job.
@@ -218,29 +225,31 @@ const processBySource: Record<
           : { decision: 'answered', ...answered };
       }
 
-      const repositoryPolicy = policy.forRepository(work.repository);
+      const repositoryPolicy = policy.forRepository(primary.repository);
       if (!repositoryPolicy.accepted || repositoryPolicy.execution === 'denied') {
         yield* Effect.logInfo('Dropped notification denied by repository policy').pipe(
-          Effect.annotateLogs({ delivery: stored.id, repository: work.repository }),
+          Effect.annotateLogs({ delivery: stored.id, repository: primary.repository }),
         );
         yield* advance;
         return { decision: 'ignored', reason: 'policy_denied', ...answered };
       }
 
-      const routing = repositoryPolicy.routingFor?.(work.sender);
-      const routed = {
-        ...work,
-        ...(routing?.reactions ? { reactions: routing.reactions } : {}),
-        ...(routing?.guidance ? { guidance: routing.guidance } : {}),
-      };
-      const enqueued = yield* queue.enqueue(
-        {
-          ...routed,
+      const enqueue = (candidate: WorkItem) => {
+        const routing = repositoryPolicy.routingFor?.(candidate.sender);
+        const work = {
+          ...candidate,
+          ...(routing?.reactions ? { reactions: routing.reactions } : {}),
+          ...(routing?.guidance ? { guidance: routing.guidance } : {}),
           ...(repositoryPolicy.execution === 'approval' ? { approvalRequired: true } : {}),
-        },
-        policy.maxQueueDepth,
-        policy.approvalExpiryMs,
-      );
+        };
+        return queue
+          .enqueue(work, policy.maxQueueDepth, policy.approvalExpiryMs)
+          .pipe(Effect.map((enqueued) => ({ work, enqueued })));
+      };
+      // The inclusive cursor can return the trigger that armed this thread alongside a new reply.
+      const first = yield* enqueue(primary);
+      const { work, enqueued } =
+        !first.enqueued.fromThisDelivery && laterReply ? yield* enqueue(laterReply) : first;
       yield* advance;
 
       yield* Effect.logInfo(
@@ -259,7 +268,7 @@ const processBySource: Record<
 
       // Fresh inserts only: a replayed notification must not acknowledge twice.
       if (enqueued.inserted && work.context !== undefined) {
-        yield* acknowledge(routed, work.context, enqueued.jobId);
+        yield* acknowledge(work, work.context, enqueued.jobId);
       }
 
       // ! Armed by triggering turns only, never by continuations: a follow-up

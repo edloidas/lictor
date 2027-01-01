@@ -42,6 +42,8 @@ export type QualifiedNotification = {
   readonly messages?: readonly TriggerRecord[];
   /** `undefined` when the thread did not become work. */
   readonly work: WorkItem | undefined;
+  /** Eligible only when an earlier delivery already queued the primary trigger. */
+  readonly laterReply?: WorkItem;
   /**
    * The reply that answers the parked question, when one arrived. The comment
    * it names is consumed: it never also appears as `work`, so answering cannot
@@ -702,6 +704,16 @@ const outranks = (candidate: Candidate, best: Candidate): boolean => {
   return kind === bestKind ? id > bestId : kind > bestKind;
 };
 
+// IDs order comment creation within one stream, never edits or review submissions.
+const replyAfter = (reply: Candidate, other: Candidate) =>
+  reply.at > other.at ||
+  (reply.at === other.at &&
+    !reply.editedAt &&
+    !other.editedAt &&
+    (reply.ref.kind === 'issue_comment' || reply.ref.kind === 'review_comment') &&
+    reply.ref.kind === other.ref.kind &&
+    reply.ref.id > other.ref.id);
+
 const ignoredFor = (reason: IgnoreReason, notes: readonly IntakeNote[]) =>
   notes.length === 0 ? { reason } : { reason, notes };
 
@@ -995,16 +1007,22 @@ export const qualifyNotification = (input: {
             )
           : undefined;
 
+      const assignedAt =
+        assignedEvent === undefined ? -1 : (parseDate(assignedEvent.created_at) ?? -1);
+      const useAssigned = assignedEvent !== undefined && assignedAt >= (mentionTrigger?.at ?? -1);
+      const afterPrimary = (reply: Candidate) =>
+        useAssigned ? reply.at > assignedAt : !mentionTrigger || replyAfter(reply, mentionTrigger);
+
       // A parked question reserves ordinary replies. Disabled mentions must never fall back to replies.
       const live = input.live === true && !closed && question === undefined;
       const mentionsHere = new Set(eligible);
       const continuationTrigger = live
         ? open.reduce<(typeof usable)[number] | undefined>((best, candidate) => {
-            if (candidate.ref.kind === 'body') return best;
+            if (candidate.ref.kind === 'body' || !afterPrimary(candidate)) return best;
             const sender = normalizeLogin(candidate.author);
             if (sender === selfLogin || !allows(sender, 'reply') || mentionsHere.has(candidate))
               return best;
-            return best === undefined || candidate.at > best.at ? candidate : best;
+            return best === undefined || replyAfter(candidate, best) ? candidate : best;
           }, undefined)
         : undefined;
 
@@ -1053,12 +1071,6 @@ export const qualifyNotification = (input: {
       // ! a continuation's grant is minted from current policy and then narrowed,
       // ! so letting a stranger's later comment demote a trusted command strips it unearned.
       // ! Between trusted triggers, newest wins — the timeline event on ties.
-      const assignedAt =
-        assignedEvent === undefined ? -1 : (parseDate(assignedEvent.created_at) ?? -1);
-      const useAssigned = assignedEvent !== undefined && assignedAt >= (mentionTrigger?.at ?? -1);
-      const hasTrustedTrigger = assignedEvent !== undefined || mentionTrigger !== undefined;
-      const useContinuation = !hasTrustedTrigger && continuationTrigger !== undefined;
-
       const common = {
         deliveryId: input.deliveryId,
         repository,
@@ -1071,6 +1083,32 @@ export const qualifyNotification = (input: {
         },
       } as const;
 
+      const commentWork = (triggering: (typeof usable)[number], continued: boolean): WorkItem => {
+        const sender = normalizeLogin(triggering.author);
+        const reason = continued ? 'continued' : 'mentioned';
+        return {
+          ...common,
+          // Only attributed edits add a timestamp to the interaction identity.
+          interactionId: JSON.stringify([
+            repository,
+            ref.kind,
+            ref.number,
+            reason,
+            triggering.ref,
+            sender,
+            selfLogin,
+            ...(triggering.editedAt === undefined ? [] : [triggering.editedAt]),
+          ]),
+          sender,
+          reasons: [reason],
+          ...(continued ? { continuation: true } : {}),
+          contextUrl: triggering.url,
+          context: triggering.ref,
+          trigger: recordOf(triggering, input.triggerMaxBytes, observedAt),
+        };
+      };
+      const reply = continuationTrigger && commentWork(continuationTrigger, true);
+      const fallback = reply && (mentionTrigger || useAssigned) ? { laterReply: reply } : {};
       if (useAssigned && assignedEvent !== undefined) {
         const { sender } = assignedEvent;
         const contextKind = reason === 'assign' ? 'assigned' : 'review_requested';
@@ -1102,43 +1140,18 @@ export const qualifyNotification = (input: {
             observedAt,
           ),
         };
-        return { work, ...answered, lastActivityAt };
+        return { work, ...fallback, ...answered, lastActivityAt };
       }
 
-      const triggering = useContinuation ? continuationTrigger : mentionTrigger;
-      if (triggering === undefined)
+      const work = mentionTrigger ? commentWork(mentionTrigger, false) : reply;
+      if (work === undefined)
         return {
           work: undefined,
           ...answered,
           lastActivityAt,
           ignored: ignoredFor('no_trigger', notes),
         };
-      const sender = normalizeLogin(triggering.author);
-      const continued = useContinuation;
-      const work: WorkItem = {
-        ...common,
-        // Identities, plus the edit time only where an edit was attributed: an
-        // unedited candidate keeps a timestamp-free identity so a replay dedupes,
-        // while a second edit of the same text is a second instruction.
-        interactionId: JSON.stringify([
-          repository,
-          ref.kind,
-          ref.number,
-          continued ? 'continued' : 'mentioned',
-          triggering.ref,
-          sender,
-          selfLogin,
-          ...(triggering.editedAt === undefined ? [] : [triggering.editedAt]),
-        ]),
-        sender,
-        reasons: [continued ? 'continued' : 'mentioned'],
-        ...(continued ? { continuation: true } : {}),
-        contextUrl: triggering.url,
-        context: triggering.ref,
-        trigger: recordOf(triggering, input.triggerMaxBytes, observedAt),
-      };
-
-      return { work, ...answered, lastActivityAt };
+      return { work, ...fallback, ...answered, lastActivityAt };
     }),
   ).pipe(
     Effect.mapError((cause) =>
