@@ -212,6 +212,7 @@ describe('qualifyNotification', () => {
 
     expect(qualified(result.exit).work).toBeUndefined();
     expect(qualified(result.exit).ignored).toEqual({ reason: 'no_subject_number' });
+    expect(qualified(result.exit).lastActivityAt).toBe(Date.parse(thread().updated_at));
     expect(result.requests).toEqual([]);
   });
 
@@ -219,13 +220,14 @@ describe('qualifyNotification', () => {
     const result = await run(
       qualifyWith({
         deliveryId: 'delivery',
-        thread: thread(),
+        thread: thread({ updated_at: '2026-08-21T10:01:00Z' }),
         policy,
         cursorMs: undefined,
       }),
       issueRoutes(issue(), [comment()]),
     );
 
+    expect(qualified(result.exit).lastActivityAt).toBe(Date.parse('2026-08-21T10:01:00Z'));
     const work = qualified(result.exit).work;
     expect(work?.sender).toBe('edloidas');
     expect(work?.repository).toBe('edloidas/sandbox');
@@ -588,7 +590,7 @@ describe('qualifyNotification', () => {
     const result = await run(
       qualifyWith({
         deliveryId: 'delivery',
-        thread: thread(),
+        thread: thread({ updated_at: '2026-08-21T10:01:00Z' }),
         policy,
         cursorMs: undefined,
       }),
@@ -597,6 +599,7 @@ describe('qualifyNotification', () => {
 
     expect(qualified(result.exit).work).toBeUndefined();
     expect(qualified(result.exit).ignored).toEqual({ reason: 'no_trigger' });
+    expect(qualified(result.exit).lastActivityAt).toBe(Date.parse('2026-08-21T10:01:00Z'));
   });
 
   // A near-miss must not match. `@adiutriel-bot` is a different account, and
@@ -915,6 +918,7 @@ describe('qualifyNotification', () => {
 
     expect(qualified(result.exit).work).toBeUndefined();
     expect(qualified(result.exit).ignored).toEqual({ reason: 'activity_time_unreadable' });
+    expect(qualified(result.exit).lastActivityAt).toBeNaN();
     expect(result.requests).toEqual([]);
   });
 
@@ -1316,9 +1320,10 @@ describe('qualifyNotification', () => {
         policy,
         cursorMs: undefined,
       }),
-      eventsRoute([event()]),
+      eventsRoute([event({ created_at: '2026-08-21T09:30:00Z' })]),
     );
 
+    expect(qualified(result.exit).lastActivityAt).toBe(Date.parse(thread().updated_at));
     const work = qualified(result.exit).work;
     expect(work?.sender).toBe('edloidas');
     expect(work?.reasons).toEqual(['assigned']);
@@ -1601,6 +1606,26 @@ describe('qualifyNotification', () => {
     expect(work?.reasons).toEqual(['assigned']);
   });
 
+  it.each(['closed', 'reopened'])(
+    'ignores an assignment made while closed when the latest transition is %s',
+    async (transition) => {
+      const result = await run(
+        qualifyWith({
+          deliveryId: 'delivery',
+          thread: thread({ reason: 'assign' }),
+          policy,
+          cursorMs: undefined,
+        }),
+        eventsRoute([
+          event({ id: 3000, event: 'closed' }),
+          event(),
+          ...(transition === 'reopened' ? [event({ id: 3002, event: 'reopened' })] : []),
+        ]),
+      );
+      expect(qualified(result.exit).work).toBeUndefined();
+    },
+  );
+
   it('drops a trusted assignment on a closed issue', async () => {
     const result = await run(
       qualifyWith({
@@ -1713,7 +1738,7 @@ describe('qualifyNotification', () => {
     const result = await run(
       qualifyWith({
         deliveryId: 'delivery',
-        thread: thread(),
+        thread: thread({ updated_at: '2026-08-21T10:01:00Z' }),
         policy,
         cursorMs: undefined,
         live: true,
@@ -1723,6 +1748,7 @@ describe('qualifyNotification', () => {
       ]),
     );
 
+    expect(qualified(result.exit).lastActivityAt).toBe(Date.parse('2026-08-21T10:01:00Z'));
     const work = qualified(result.exit).work;
     if (login === 'stranger') {
       expect(work).toBeUndefined();
@@ -1786,7 +1812,7 @@ describe('qualifyNotification', () => {
     const result = await run(
       qualifyWith({
         deliveryId: 'delivery',
-        thread: thread(),
+        thread: thread({ updated_at: '2026-08-21T10:01:00Z' }),
         policy,
         cursorMs: undefined,
         live: true,
@@ -1798,6 +1824,7 @@ describe('qualifyNotification', () => {
     );
 
     const qualification = qualified(result.exit);
+    expect(qualification.lastActivityAt).toBe(Date.parse('2026-08-21T10:01:00Z'));
     expect(qualification.answer).toEqual({
       questionId: 'question-1',
       url: 'https://github.com/edloidas/sandbox/issues/7#issuecomment-99',

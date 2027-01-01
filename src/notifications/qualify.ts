@@ -463,6 +463,15 @@ const fetchTriggeringEvent = <E>(
             normalizeLogin(event.requested_reviewer?.login ?? '') === selfLogin;
     });
     if (rescinded) return undefined;
+    const transition = events.findLastIndex(
+      ({ event }) => event === 'closed' || event === 'reopened',
+    );
+    if (events[transition]?.event === 'closed' || chosenIndex < transition) {
+      yield* Effect.logInfo(
+        'Trigger skipped: reassign or request review again after reopening.',
+      ).pipe(Effect.annotateLogs({ repository, subject: number, reason }));
+      return undefined;
+    }
     const { id, created_at } = chosen.event;
     return { id, created_at, sender: chosen.sender };
   });
@@ -965,9 +974,9 @@ export const qualifyNotification = (input: {
       const notes: readonly IntakeNote[] =
         triggerReason !== undefined && closed ? ['subject_closed'] : [];
       if (triggerReason !== undefined && closed) {
-        yield* Effect.logInfo('Trigger skipped: the subject is closed').pipe(
-          Effect.annotateLogs({ repository, subject: ref.number, reason: triggerReason }),
-        );
+        yield* Effect.logInfo(
+          'Trigger skipped: the subject is closed. Reassign or request review again after reopening.',
+        ).pipe(Effect.annotateLogs({ repository, subject: ref.number, reason: triggerReason }));
       }
       const assignedEvent =
         triggerReason !== undefined && !closed
