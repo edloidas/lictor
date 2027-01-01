@@ -116,7 +116,7 @@ and error details stay local and are available through `bun cli job.show`.
 
 ## Personal Codex settings
 
-The default executor runs `codex` from PATH in a temporary checkout with a
+The default executor runs `codex` from PATH in a fresh job session with a
 workspace-write sandbox. Set `LICTOR_CODEX_BINARY` to an absolute executable
 path and `LICTOR_CODEX_MODEL` to choose a model. Paths support a leading
 `~/`. Use `LICTOR_CODEX_SANDBOX=read-only` for jobs that need no file edits.
@@ -141,7 +141,21 @@ For example, set `LICTOR_CODEX_SOURCE=~/.codex` and
 `LICTOR_CODEX_HOME=~/.lictor/codex`. Use the separate login below.
 Never copy or link personal credentials into the daemon home.
 
-When cloning is allowed, `LICTOR_WORKSPACE=temporary` (default) checks out the clone directly.
+Codex starts in `sessions/job-<id>/` with a separate temporary `HOME`.
+Run repository commands in `checkout/` and return artifact paths relative
+to that directory. The MCP client starts outside the session with the
+daemon's Bun executable.
+
+The local Responses probe on Codex 0.180.0 loaded even a symlinked
+`AGENTS.md` when launched inside a checkout. Marking that checkout
+trusted also loaded its developer instructions and started its MCP server.
+In both sandbox modes, launching from the parent kept root and nested
+instructions, checkout skills and local configuration out of the initial
+request. Neither the test hook nor the checkout MCP server ran. Tools can
+still read repository files as data. Run the probe after upgrading Codex
+with `LICTOR_TEST_CODEX=1 bun test test/agent-executor.test.ts`.
+
+When cloning is allowed, `LICTOR_WORKSPACE=temporary` (default) clones into `checkout/`.
 With `LICTOR_WORKSPACE=worktree`, each job gets a fresh clone without
 a checkout in `sessions/job-<id>/store` and a detached linked worktree
 in `checkout` beside it. This requires a repository with a commit and

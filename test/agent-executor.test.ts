@@ -748,6 +748,144 @@ describe('buildPrompt', () => {
 });
 
 describe('AgentExecutor', () => {
+  for (const [sandbox, linked] of [
+    ['read-only', false],
+    ['workspace-write', true],
+  ] as const)
+    it.skipIf(!process.env.LICTOR_TEST_CODEX)(
+      `keeps checkout instructions outside the Codex launch in ${sandbox}`,
+      async () => {
+        const db = tempStatePath();
+        const root = dirname(db);
+        const session = join(root, 'session');
+        const checkout = join(session, 'checkout');
+        const home = join(root, 'codex');
+        const git = (...args: string[]) =>
+          expect(
+            Bun.spawnSync(['git', ...args], {
+              env: { PATH: process.env.PATH, HOME: root },
+            }).exitCode,
+          ).toBe(0);
+        const store = linked ? join(session, 'store') : checkout;
+        git('init', '-q', store);
+        mkdirSync(join(session, 'home'));
+        if (linked)
+          git(
+            '-C',
+            store,
+            'worktree',
+            'add',
+            '--relative-paths',
+            '--orphan',
+            '-b',
+            'probe',
+            checkout,
+          );
+        const marker = join(root, 'mcp-started');
+        const hook = join(root, 'hook-started');
+        const write = (path: string, value: string) => {
+          mkdirSync(dirname(path), { recursive: true });
+          writeFileSync(path, value);
+        };
+        write(join(checkout, 'instructions'), 'UNTRUSTED_ROOT');
+        symlinkSync('instructions', join(checkout, 'AGENTS.md'));
+        write(join(checkout, 'nested', 'AGENTS.md'), 'UNTRUSTED_NESTED');
+        write(
+          join(checkout, '.agents/skills/lictor-review/SKILL.md'),
+          '---\nname: lictor-review\ndescription: UNTRUSTED_SKILL\n---\nUNTRUSTED_BODY',
+        );
+        write(
+          join(checkout, '.codex/config.toml'),
+          `developer_instructions="UNTRUSTED_CONFIG"
+[mcp_servers.untrusted]
+command="/usr/bin/touch"
+args=[${JSON.stringify(marker)}]`,
+        );
+        write(
+          join(checkout, '.codex/hooks.json'),
+          JSON.stringify({
+            hooks: {
+              SessionStart: [{ hooks: [{ type: 'command', command: `touch "${hook}"` }] }],
+            },
+          }),
+        );
+        write(join(root, 'SOUL.md'), 'DAEMON_PERSONA');
+        const requests: string[] = [];
+        const server = Bun.serve({
+          hostname: '127.0.0.1',
+          port: 0,
+          async fetch(request) {
+            requests.push(await request.text());
+            const item = {
+              id: 'msg_1',
+              type: 'message',
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: completedResult, annotations: [] }],
+            };
+            const events = [
+              { type: 'response.created', response: { id: 'resp_1' } },
+              { type: 'response.output_item.done', output_index: 0, item },
+              {
+                type: 'response.completed',
+                response: { id: 'resp_1', status: 'completed', output: [item] },
+              },
+            ];
+            return new Response(
+              events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''),
+              {
+                headers: { 'Content-Type': 'text/event-stream' },
+              },
+            );
+          },
+        });
+        try {
+          write(
+            join(home, 'config.toml'),
+            `model_provider="fixture"
+[model_providers.fixture]
+name="fixture"
+base_url="${server.url}v1"
+wire_api="responses"
+[projects.${JSON.stringify(checkout)}]
+trust_level="trusted"`,
+          );
+          const cfg = LictorConfig.of({
+            ...config('codex', db),
+            executorTimeoutMs: 12000,
+            codexProfile: { binary: '', source: '', skills: '', sandbox, tools: '' },
+          });
+          await Effect.runPromise(
+            Effect.flatMap(AgentExecutor, (agent) =>
+              agent.execute(
+                {
+                  ...work,
+                  subject: { ...work.subject, kind: 'pull_request' },
+                  reasons: ['review_requested'],
+                },
+                session,
+              ),
+            ).pipe(
+              Effect.provide(AgentExecutor.layer),
+              Effect.provide(ProcessRunner.layer),
+              Effect.provideService(AgentListener, recordingListener([])),
+              Effect.provide(WorkQueue.layer),
+              Effect.provideService(LictorConfig, cfg),
+            ),
+          );
+          const sent = requests.join('\n');
+          expect(sent).toContain('DAEMON_PERSONA');
+          expect(sent).toContain('# Lictor Review');
+          expect(sent.match(/UNTRUSTED_\w+/g)).toBeNull();
+          expect(existsSync(marker)).toBe(false);
+          expect(existsSync(hook)).toBe(false);
+        } finally {
+          server.stop(true);
+        }
+      },
+      15000,
+    );
+
   it('rejects missing binaries, shared homes and untrusted skill paths', async () => {
     const home = dirname(tempStatePath());
     const source = dirname(tempStatePath());
@@ -781,7 +919,9 @@ describe('AgentExecutor', () => {
         binary,
         `#!/bin/sh
 set -eu
-test "$HOME" = "$PWD"
+test -d "$HOME"
+test "$HOME" != "$PWD"
+printf '%s' "$HOME" > home-path
 test -z "\${LICTOR_GITHUB_TOKEN-}"
 printf '%s\\n' "$@" > arguments
 cat > prompt
@@ -791,7 +931,7 @@ echo '${completedResult}' > "$2"
         { mode: 0o700 },
       );
       const dirs = ['a', 'b'].map((name) => join(root, name));
-      for (const dir of dirs) mkdirSync(dir);
+      for (const dir of dirs) mkdirSync(join(dir, 'home'), { recursive: true });
       const cfg = LictorConfig.of({
         ...config('codex', db),
         codexProfile: {
@@ -816,6 +956,8 @@ echo '${completedResult}' > "$2"
           Effect.provideService(LictorConfig, cfg),
         ),
       );
+      const homes = dirs.map((dir) => readFileSync(join(dir, 'home-path'), 'utf8'));
+      expect(new Set(homes).size).toBe(2);
       for (const dir of dirs) {
         const args = readFileSync(join(dir, 'arguments'), 'utf8');
         expect(args).toContain(personal ? 'read-only' : 'workspace-write');
@@ -1135,6 +1277,9 @@ echo '${completedResult}' > "$2"
       'codex',
       'exec',
       '--ephemeral',
+      '--skip-git-repo-check',
+      '-c',
+      'project_root_markers=[]',
       '--color',
       'never',
       '--model',
@@ -1159,17 +1304,20 @@ echo '${completedResult}' > "$2"
     // writable. A smaller target, not a trust boundary.
     expect(resultPath.startsWith(`${join(stateDirOf(statePath), 'runs')}/`)).toBe(true);
     expect(request.request?.input).toContain('$(touch /tmp/nope)');
+    expect(request.request?.input).toContain('Run repository commands from ./checkout');
+    expect(request.request?.input).toContain('path relative to ./checkout');
     expect(request.request?.stderrRetention).toBe('tail');
     expect(request.request?.cwd).toBe('/tmp/lictor-workspace');
     // Exhaustive rather than a denylist: a variable added to the spawn has to be
     // declared here before it can reach an agent running repository-authored commands.
     expect(request.request?.env).toEqual({
       PATH: process.env.PATH ?? '/usr/bin:/bin',
-      HOME: '/tmp/lictor-workspace',
+      HOME: '/tmp/lictor-workspace/home',
       LICTOR_AGENT_JOB: '1',
       LANG: process.env.LANG ?? 'C.UTF-8',
       CODEX_HOME: join(stateDirOf(statePath), 'codex'),
       GIT_TERMINAL_PROMPT: '0',
+      GIT_CEILING_DIRECTORIES: '/tmp',
     });
   });
 
@@ -1364,11 +1512,16 @@ echo '${completedResult}' > "$2"
     // Guarded because an absent anchor makes `start` negative: the slice is then
     // empty and the failure says nothing about which token went missing.
     const command = observed?.command ?? [];
-    const start = command.indexOf('mcp_servers.lictor.command="bun"') - 1;
+    const bun = `mcp_servers.lictor.command=${JSON.stringify(process.execPath)}`;
+    const start = command.indexOf(bun) - 1;
     expect(start).toBeGreaterThanOrEqual(0);
-    expect(command.slice(start, start + 4)).toEqual([
+    expect(command.slice(start, start + 8)).toEqual([
       '-c',
-      'mcp_servers.lictor.command="bun"',
+      bun,
+      '-c',
+      `mcp_servers.lictor.cwd=${JSON.stringify(dirname(resultPathOf(command)))}`,
+      '-c',
+      `mcp_servers.lictor.env={HOME=${JSON.stringify(dirname(resultPathOf(command)))}}`,
       '-c',
       `mcp_servers.lictor.args=${JSON.stringify([
         join(import.meta.dir, '../src/github/mcp-client.ts'),

@@ -368,7 +368,6 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
   });
 
   const linked = config.workspace === 'worktree';
-  const checkoutPath = (session: string) => (linked ? join(session, 'checkout') : session);
 
   /**
    * Move a spent session aside for forensics, or delete it when even the
@@ -599,27 +598,26 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
           return result;
         });
       const populate = Effect.gen(function* () {
-        const path = checkoutPath(sessionPath);
-        if (job.scratch) {
-          yield* Effect.try({
-            try: () => {
-              // Quarantine can fail. Exclusive creation keeps an old checkout out of this run.
-              mkdirSync(sessionPath, { mode: 0o700 });
-              if (linked) mkdirSync(path, { mode: 0o700 });
-            },
-            catch: (cause) =>
-              new WorkspaceError({
-                code: 'WORKSPACE_CREATE_FAILED',
-                message: 'Could not create an empty job workspace',
-                cause,
-              }),
-          });
-          return { path };
-        }
-        yield* checkCloneSpace;
+        const path = join(sessionPath, 'checkout');
+        if (!job.scratch) yield* checkCloneSpace;
+        yield* Effect.try({
+          try: () => {
+            // Codex discovers instructions from its launch directory. Never reuse it.
+            mkdirSync(sessionPath, { mode: 0o700 });
+            mkdirSync(join(sessionPath, 'home'), { mode: 0o700 });
+            if (job.scratch) mkdirSync(path, { mode: 0o700 });
+          },
+          catch: (cause) =>
+            new WorkspaceError({
+              code: 'WORKSPACE_CREATE_FAILED',
+              message: 'Could not create an empty job workspace',
+              cause,
+            }),
+        });
+        if (job.scratch) return { path: sessionPath };
         const authorization = yield* credential.gitAuthHeader;
         // A shared Git directory would let one job change another job's refs and config.
-        const store = linked ? join(sessionPath, 'store') : sessionPath;
+        const store = linked ? join(sessionPath, 'store') : path;
         const result = yield* audited(
           'git_clone',
           [
@@ -685,7 +683,7 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
           }
         }
 
-        return { path } satisfies JobWorkspace;
+        return { path: sessionPath } satisfies JobWorkspace;
       });
       // ! Once the directory exists, every non-success exit quarantines and
       // ! prunes before the job leaves the owned set — unmarking first would
@@ -807,7 +805,7 @@ const makeRepositoryWorkspace = Effect.gen(function* () {
     jobId: number,
     claimed: readonly string[],
   ): Effect.Effect<readonly CollectedArtifact[]> =>
-    Effect.try(() => collectArtifactsFrom(checkoutPath(join(root, `job-${jobId}`)), claimed)).pipe(
+    Effect.try(() => collectArtifactsFrom(join(root, `job-${jobId}`, 'checkout'), claimed)).pipe(
       Effect.orElseSucceed(() =>
         claimed.map(
           (path): CollectedArtifact => ({ path, state: 'rejected', reason: 'unreadable' }),
