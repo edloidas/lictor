@@ -319,6 +319,14 @@ attempt with its timing and stored result or error, the newest 200 audit rows
 (with `auditTotal` when there are more), the mutations and their receipts, the
 retained artifacts, and the outcome delivery state.
 
+An uncertain append or forced branch update holds the job before another
+automatic attempt. Check `operations` in `job.show` for `sent` or `unresolved`
+entries without `releasedAt`. For `update_branch` with `force: true`, compare
+the recorded ref and SHA with GitHub before approving. `job.approve` releases
+a pending hold. An explicit `job.retry` on a failed job also releases earlier
+uncertain writes. Both keep the original outcome in the ledger. Forced
+updates require the full ref and SHA to fit the 512-byte limit per field.
+
 `delivery.list [limit] [owner/repo[#number]]` and `delivery.show <id>` explain a
 notification that produced no job. Each delivery carries its repository and
 subject, and a `decision`: `queued` or `duplicate` with the job id, `answered`

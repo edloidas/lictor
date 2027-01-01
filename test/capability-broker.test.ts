@@ -1062,6 +1062,87 @@ describe('CapabilityBroker', () => {
     expect(triggered.bodies[0]).toContain('"force":true');
   });
 
+  const retryBranch = (input: Record<string, unknown>, status: number, allowForce = true) =>
+    run(
+      Effect.gen(function* () {
+        const broker = yield* CapabilityBroker;
+        const queue = yield* WorkQueue;
+        const session = yield* claimSession;
+        const exit = yield* Effect.exit(
+          broker.callTool({
+            ...session,
+            name: 'update_branch',
+            input: { ref: 'heads/topic', sha: 'a'.repeat(40), ...input },
+          }),
+        );
+        yield* queue.fail(
+          session.jobId,
+          session.attemptNumber,
+          'timeout',
+          Date.now() - 1,
+          'failed',
+        );
+        return {
+          exit,
+          next: yield* queue.claim,
+          job: yield* queue.job(session.jobId),
+          operations: yield* queue.operationsFor(session.jobId),
+        };
+      }),
+      `[defaults.capabilities]\nbranches = true${allowForce ? '\nforcePush = true' : ''}`,
+      { status },
+    );
+
+  it('holds a retry after an uncertain forced update and retains the exact branch intent', async () => {
+    const extras = Object.fromEntries(Array.from({ length: 10 }, (_, n) => [n, 'x'.repeat(512)]));
+    const result = await retryBranch({ ...extras, force: true }, 502);
+    const intent = { ref: 'heads/topic', sha: 'a'.repeat(40), force: true };
+    expect(result.methods).toEqual(['PATCH']);
+    expect(JSON.parse(result.bodies[0] ?? '')).toEqual(intent);
+    expect(result.value.operations).toMatchObject([{ tool: 'update_branch', state: 'unresolved' }]);
+    expect(JSON.parse(result.value.operations[0]?.input ?? '')).toEqual(intent);
+    expect(result.value.next).toBeUndefined();
+    expect(result.value.job).toMatchObject({
+      status: 'pending',
+      attempts: 1,
+      work: { approvalRequired: true },
+    });
+  });
+
+  it('only sends forced updates whose full target fits in the ledger', async () => {
+    const ref = 'heads/'.padEnd(512, 'x');
+    const exact = await retryBranch({ ref, force: true }, 502);
+    expect(exact.methods).toEqual(['PATCH']);
+    expect(JSON.parse(exact.value.operations[0]?.input ?? '').ref).toBe(ref);
+    for (const field of [{ ref: `${ref}x` }, { sha: 'a'.repeat(513) }]) {
+      const over = await retryBranch({ ...field, force: true }, 502);
+      expect(failure(over.value.exit)).toMatchObject({ code: 'CAPABILITY_INPUT_INVALID' });
+      expect(over.requests).toHaveLength(0);
+      expect(over.value.operations).toHaveLength(0);
+    }
+  });
+
+  it('allows retry past normal updates and known forced outcomes', async () => {
+    for (const [force, status, state] of [
+      [false, 502, 'unresolved'],
+      [true, 422, 'refused'],
+      [true, 200, 'landed'],
+    ] as const) {
+      const { value } = await retryBranch({ force }, status);
+      expect(value.operations).toMatchObject([{ state }]);
+      expect(value.next?.attempts).toBe(2);
+    }
+  });
+
+  it('denies forced updates by default and rejects non-boolean force before dispatch', async () => {
+    const denied = await retryBranch({ force: true }, 200, false);
+    expect(failure(denied.value.exit)).toMatchObject({ code: 'CAPABILITY_DENIED' });
+    expect(denied.requests).toHaveLength(0);
+    const invalid = await retryBranch({ force: 'true' }, 200);
+    expect(failure(invalid.value.exit)).toMatchObject({ code: 'CAPABILITY_INPUT_INVALID' });
+    expect(invalid.requests).toHaveLength(0);
+  });
+
   /** Claims a job under a policy granting `review`, then makes one call. */
   const reviewCall = (
     name:

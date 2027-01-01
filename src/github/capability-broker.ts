@@ -1,7 +1,7 @@
 import { Clock, Context, Data, Effect, Exit, Layer, Option, Result, Schema } from 'effect';
 import type { HttpClientResponse } from 'effect/http';
 import { HttpClientRequest } from 'effect/http';
-import { bounded } from '../bounded.ts';
+import { bounded, exceeds } from '../bounded.ts';
 import { Policy } from '../policy.ts';
 import { followTool } from '../queue/autonomy.ts';
 import { type QueuedJob, WorkQueue } from '../queue/work-queue.ts';
@@ -416,20 +416,31 @@ const boundedInput = (input: Readonly<Record<string, unknown>>): void => {
   }
 };
 
-/**
- * Commit authorship is GitHub's to assign, not the agent's.
- *
- * The tool schema allows additional properties, so `create_commit` would
- * otherwise forward whatever `author` and `committer` the agent supplied. That
- * was cosmetic while every commit was visibly `lictor[bot]`; once commits carry
- * a person's account it becomes a way to attribute work to someone who did not
- * do it. Dropping the fields makes GitHub fall back to the authenticated user.
- */
-const pinCommitIdentity = (
+const restBody = (
   tool: BrokerTool,
   input: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> => {
+  if (tool === 'update_branch') {
+    const { ref, sha, force } = input;
+    if (force !== undefined && typeof force !== 'boolean') {
+      throw new CapabilityError({
+        code: 'CAPABILITY_INPUT_INVALID',
+        message: 'force must be a boolean',
+      });
+    }
+    if (
+      force &&
+      [ref, sha].some((field) => typeof field !== 'string' || exceeds(field, AUDIT_FIELD_BYTES))
+    ) {
+      throw new CapabilityError({
+        code: 'CAPABILITY_INPUT_INVALID',
+        message: `Forced updates require ref and sha strings of at most ${AUDIT_FIELD_BYTES} bytes each`,
+      });
+    }
+    return { ref, sha, force };
+  }
   if (tool !== 'create_commit') return input;
+  // GitHub assigns authorship from the authenticated account when both fields are absent.
   const { author: _author, committer: _committer, ...rest } = input;
   return rest;
 };
@@ -978,7 +989,7 @@ const makeCapabilityBroker = Effect.gen(function* () {
         const body = yield* Effect.try({
           try: () =>
             graphqlBody(expectedRepository, request.name, request.input) ??
-            pinCommitIdentity(request.name, request.input),
+            restBody(request.name, request.input),
           catch: (cause) =>
             cause instanceof CapabilityError
               ? cause
@@ -1001,7 +1012,8 @@ const makeCapabilityBroker = Effect.gen(function* () {
                 attemptNumber: job.attempts,
                 tool: request.name,
                 operationClass,
-                input: auditInput,
+                // Keep the branch and force flag even if extra arguments exceeded the audit limit.
+                input: request.name === 'update_branch' ? sanitized(body) : auditInput,
               });
         const { response, answer } = yield* Effect.gen(function* () {
           const response = yield* client.execute(httpRequest);

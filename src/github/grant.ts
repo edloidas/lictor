@@ -65,7 +65,8 @@ export const toolCapabilities: Readonly<Record<BrokerTool, ToolCapability>> = {
 
 /**
  * What repeating a call does: `content` yields the same SHA or an unreferenced
- * object, `state` is a no-op or a refusal, `append` is a visible duplicate.
+ * object, `state` normally yields a no-op or a refusal, `append` is a visible
+ * duplicate. A forced branch update can overwrite a later change.
  */
 export type OperationClass = 'read' | 'content' | 'state' | 'append';
 
