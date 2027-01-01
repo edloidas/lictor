@@ -1500,6 +1500,102 @@ describe('Worker.runOnce', () => {
   });
 });
 
+describe('Worker.runOnce without a clone', () => {
+  const mentioned: WorkItem = { ...prWork, reasons: ['mentioned'], approvalRequired: false };
+  const continuation: WorkItem = { ...mentioned, reasons: ['continued'], continuation: true };
+  const approval = { execution: 'approval' as const, capabilities: readAndComment };
+  const cases: readonly [
+    string,
+    WorkItem,
+    Partial<RepositoryPolicy>,
+    boolean,
+    ('mentioned' | 'assigned')?,
+  ][] = [
+    ['PR mention', mentioned, approval, true],
+    ['continued mention', continuation, approval, true, 'mentioned'],
+    ['continued assignment', continuation, approval, false, 'assigned'],
+    ['missing origin', continuation, approval, false],
+    ['PR assignment', { ...mentioned, reasons: ['mentioned', 'assigned'] }, approval, false],
+    ['review', { ...mentioned, reasons: ['review_requested'] }, approval, false],
+    ['approved then automatic', mentioned, { capabilities: readAndComment }, false],
+    [
+      'scripts granted',
+      mentioned,
+      { ...approval, capabilities: { ...readAndComment, scripts: ['build'] } },
+      false,
+    ],
+    [
+      'automatic mention',
+      { ...work, reasons: ['mentioned'] },
+      { capabilities: readAndComment },
+      false,
+    ],
+    [
+      'broader grant',
+      mentioned,
+      { ...approval, capabilities: { ...readAndComment, branches: true } },
+      false,
+    ],
+    ['clone permitted', mentioned, { ...approval, clone: 'allowed' }, false],
+  ];
+  for (const [label, item, repository, scratch, origin] of cases) {
+    it(`chooses the workspace for ${label}`, async () => {
+      const calls: Parameters<(typeof RepositoryWorkspace.Service)['acquire']>[0][] = [];
+      await run(
+        Effect.gen(function* () {
+          const queue = yield* WorkQueue;
+          if (origin)
+            yield* queue.markLive({
+              repository: item.repository,
+              subjectKind: item.subject.kind,
+              subjectNumber: item.subject.number,
+              expiresAt: Date.now() + 60000,
+              origin: { reason: origin, source: { kind: 'issue_comment', id: 1 }, jobId: 1 },
+            });
+          yield* queue.enqueue(item);
+          yield* (yield* Worker).runOnce;
+        }),
+        () => Effect.succeed({ status: 'completed', summary: 'done' }),
+        3,
+        true,
+        (request) => {
+          calls.push(request);
+          return Effect.succeed({ path: '/tmp/lictor-job' });
+        },
+        { repository },
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.scratch === true).toBe(scratch);
+      if (scratch) expect(calls[0]?.ref).toBeUndefined();
+    });
+  }
+
+  it('identifies checkout-dependent work in the local failure log', async () => {
+    const logs: LogLine[] = [];
+    await run(
+      Effect.gen(function* () {
+        yield* (yield* WorkQueue).enqueue(approvedWork);
+        yield* (yield* Worker).runOnce;
+      }).pipe(Effect.provide(capture(logs))),
+      () => Effect.die('checkout required'),
+      3,
+      true,
+      () =>
+        new WorkspaceError({
+          code: 'WORKSPACE_CLONE_DENIED',
+          message: 'clone denied',
+          retryable: false,
+        }),
+      { repository: approval },
+    );
+    expect(annotationsOf(logs, 'Queued work failed')).toMatchObject({
+      repository: work.repository,
+      trigger: 'assigned',
+      missingCapability: 'clone',
+    });
+  });
+});
+
 describe('Worker.runOnce observability', () => {
   const warning = 'Job lacks the capability required for its response';
   const review: WorkItem = { ...prWork, reasons: ['mentioned', 'assigned', 'review_requested'] };

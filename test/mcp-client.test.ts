@@ -1,14 +1,17 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'bun:test';
-import { rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { Effect, Layer, Redacted, type Scope } from 'effect';
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { LictorConfig } from '../src/config.ts';
 import { AgentListener } from '../src/control/agent-listener.ts';
+import { ControlPlane } from '../src/control/control-plane.ts';
+import { AgentExecutor } from '../src/executor/agent-executor.ts';
+import { ProcessRunner } from '../src/executor/process-runner.ts';
 import { CapabilityBroker } from '../src/github/capability-broker.ts';
 import { GitHubClient } from '../src/github/client.ts';
-import type { GitHubCredentialError } from '../src/github/credential.ts';
+import { GitHubCredential, type GitHubCredentialError } from '../src/github/credential.ts';
 import { CredentialHealth } from '../src/github/credential-health.ts';
 import { mintGrant } from '../src/github/grant.ts';
 import { GitHubIdentity } from '../src/github/identity.ts';
@@ -16,6 +19,8 @@ import { Policy, parsePolicy } from '../src/policy.ts';
 import { WorkQueue } from '../src/queue/work-queue.ts';
 import { scheduleTick } from '../src/scheduler.ts';
 import type { WorkItem } from '../src/work-item.ts';
+import { Worker } from '../src/worker.ts';
+import { DiskStat, RepositoryWorkspace } from '../src/workspace/repository-workspace.ts';
 import { socketDirectory } from './socket-directory.ts';
 
 const work: WorkItem = {
@@ -34,6 +39,12 @@ const work: WorkItem = {
 };
 
 const issueBody = { number: 13, title: 'Capability transport', state: 'open' };
+const comment = {
+  id: 33,
+  body: 'answer',
+  html_url: 'https://github.com/other/repo/issues/13#issuecomment-33',
+  created_at: '2026-08-21T10:00:00Z',
+};
 
 const config = (stateDir: string) =>
   LictorConfig.of({
@@ -91,7 +102,7 @@ const toolsCall = {
 
 const envelope = JSON.stringify({ mcp: toolsCall });
 
-/** Everything real but GitHub — a second double here and the file stops proving anything. */
+/** Real broker, listener and queue against a stub GitHub client. */
 const session = <A, E>(
   body: (context: {
     readonly stateDir: string;
@@ -112,6 +123,10 @@ const session = <A, E>(
   );
   const client = HttpClient.make((request) => {
     requests.push(request.url);
+    if (request.method === 'POST' && request.url.endsWith('/issues/13/comments'))
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, Response.json(comment, { status: 201 })),
+      );
     if (persistentDir) {
       const last = request.url.includes('&page=2');
       const checks = request.url.includes('check-runs');
@@ -197,6 +212,118 @@ const session = <A, E>(
     if (!persistentDir) rmSync(stateDir, { recursive: true, force: true });
   });
 };
+
+it.each(['temporary', 'worktree'] as const)(
+  'runs an approved conversation without Git in %s mode',
+  async (workspace) => {
+    await session(({ stateDir, requests }) => {
+      const runner = ProcessRunner.of({
+        run: ({ command, cwd, env, input }) =>
+          Effect.gen(function* () {
+            expect(command[0]).toBe('codex');
+            expect(command).toContain('--skip-git-repo-check');
+            expect(command).toContain('project_root_markers=[]');
+            expect(input).toContain('No repository checkout');
+            expect(readdirSync(cwd)).toEqual([]);
+            expect(env?.HOME).toBe(cwd);
+            expect(env?.GIT_CEILING_DIRECTORIES).toBe(dirname(cwd));
+            const args = command.find((arg) => arg.startsWith('mcp_servers.lictor.args='));
+            const [, socket] = JSON.parse(args?.slice(args.indexOf('=') + 1) ?? '[]');
+            const call = (name: string) =>
+              send(
+                socket,
+                JSON.stringify({
+                  mcp: {
+                    ...toolsCall,
+                    params: { name, arguments: { number: 13, body: 'answer' } },
+                  },
+                }),
+              ).pipe(
+                Effect.orDie,
+                Effect.map((line) => JSON.parse(line).result),
+              );
+            expect(JSON.parse((yield* call('get_issue')).result.content[0].text)).toEqual(
+              issueBody,
+            );
+            expect(JSON.parse((yield* call('create_comment')).result.content[0].text)).toEqual(
+              comment,
+            );
+            expect((yield* call('create_issue')).error.message).toBe('CAPABILITY_DENIED');
+            writeFileSync(join(cwd, 'report.txt'), 'answer');
+            writeFileSync(
+              command[command.indexOf('-o') + 1] ?? '',
+              JSON.stringify({
+                status: 'completed',
+                summary: 'answered',
+                artifacts: ['report.txt'],
+              }),
+            );
+            return {
+              exitCode: 0,
+              stdout: '',
+              stderr: '',
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            };
+          }),
+      });
+      const services = Layer.mergeAll(
+        AgentExecutor.layer,
+        RepositoryWorkspace.layer,
+        ControlPlane.layer,
+      );
+      return Effect.gen(function* () {
+        const queue = yield* WorkQueue;
+        const worker = yield* Worker;
+        const { jobId } = yield* queue.enqueue({
+          ...work,
+          repository: 'other/repo',
+          reasons: ['mentioned'],
+          approvalRequired: true,
+        });
+        expect(yield* worker.runOnce).toBe(false);
+        yield* (yield* ControlPlane).execute({ command: 'job.approve', args: [String(jobId)] });
+        const dir = join(stateDir, 'sessions', `job-${jobId}`);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'stale'), '');
+        expect(yield* worker.runOnce).toBe(true);
+        const job = yield* queue.job(jobId);
+        expect(job?.status, job?.lastError).toBe('completed');
+        expect(requests).toEqual([
+          'https://api.github.test/repos/other/repo/issues/13',
+          'https://api.github.test/repos/other/repo/issues/13/comments',
+        ]);
+        expect(yield* queue.artifactsFor(jobId)).toMatchObject([
+          { path: 'report.txt', state: 'retained' },
+        ]);
+        expect(existsSync(dir)).toBe(false);
+        expect(existsSync(`${dir}.failed-1/stale`)).toBe(true);
+      }).pipe(
+        Effect.provide(Worker.layer),
+        Effect.provide(services),
+        Effect.provideService(
+          LictorConfig,
+          LictorConfig.of({
+            ...config(stateDir),
+            ...(workspace === 'worktree' ? { workspace } : {}),
+          }),
+        ),
+        Effect.provideService(ProcessRunner, runner),
+        Effect.provideService(
+          GitHubCredential,
+          GitHubCredential.of({
+            token: Effect.die('unexpected token'),
+            gitAuthHeader: Effect.die('unexpected Git credential'),
+          }),
+        ),
+        Effect.provideService(
+          DiskStat,
+          DiskStat.of({ statfs: () => ({ bavail: 900 * 1024, bsize: 1024 }) }),
+        ),
+      );
+    });
+  },
+);
 
 const running = Effect.gen(function* () {
   const queue = yield* WorkQueue;
