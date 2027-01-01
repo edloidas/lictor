@@ -116,6 +116,7 @@ const services = (
     readonly commentBody?: string;
     readonly policy?: string;
     readonly extraComments?: readonly unknown[];
+    readonly routes?: () => ReturnType<typeof routesFor>;
   },
 ) => {
   const ConfigLive = Layer.succeed(
@@ -131,17 +132,15 @@ const services = (
   let delayed = false;
   const client = HttpClient.make((request) => {
     options.requests.push(request.url);
+    const routes = options.routes?.() ?? routesFor(options.commentBody, options.extraComments);
+    const payload = routes.find(([fragment]) => request.url.includes(fragment))?.[1] ?? {};
     const respond = Effect.succeed(
       HttpClientResponse.fromWeb(
         request,
-        new Response(
-          JSON.stringify(
-            routesFor(options.commentBody, options.extraComments).find(([fragment]) =>
-              request.url.includes(fragment),
-            )?.[1] ?? {},
-          ),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        ),
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
       ),
     );
     if (options.firstRequestDelayMs === undefined || delayed) return respond;
@@ -616,6 +615,160 @@ allow = ["edloidas/lictor"]`;
 
     expect(result.cursor).toBe(Date.parse('2026-08-21T10:00:00Z'));
   });
+
+  it('keeps the cursor through an unreadable timestamp and a failed enqueue, then replays once', async () => {
+    let attempts = 0;
+    const reactions: string[] = [];
+    const before = Date.parse('2026-08-21T09:00:00Z');
+    const updated_at = '2026-08-21T10:01:00Z';
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const queue = yield* WorkQueue;
+          const worker = yield* DeliveryWorker;
+          const deliver = (id: string, time: string) =>
+            queue
+              .receiveDelivery({
+                id,
+                event: 'notification',
+                source: 'notification',
+                body: JSON.stringify({ ...JSON.parse(body), updated_at: time }),
+              })
+              .pipe(Effect.andThen(worker.runOnce));
+          yield* queue.advanceNotificationCursor('14567', before);
+          yield* deliver('invalid', 'bad-date');
+          expect((yield* queue.inspectDelivery('invalid'))?.decision).toEqual({
+            decision: 'ignored',
+            reason: 'activity_time_unreadable',
+          });
+          expect(yield* queue.notificationCursor('14567')).toBe(before);
+          yield* deliver('valid', updated_at);
+          expect(yield* queue.deliveryStatus('valid')).toBe('pending');
+          expect(yield* queue.notificationCursor('14567')).toBe(before);
+          expect(yield* queue.listJobs(10)).toHaveLength(0);
+          yield* worker.runOnce;
+          expect(yield* queue.notificationCursor('14567')).toBe(Date.parse(updated_at));
+          expect((yield* queue.inspectDelivery('valid'))?.decision?.decision).toBe('queued');
+          yield* deliver('replay', updated_at);
+          expect((yield* queue.inspectDelivery('replay'))?.decision).toEqual({
+            decision: 'ignored',
+            reason: 'no_trigger',
+          });
+          expect(yield* queue.listJobs(10)).toHaveLength(1);
+          expect(reactions).toHaveLength(1);
+        }).pipe(
+          Effect.provide(Logger.layer([])),
+          Effect.provide(
+            services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), reactions, {
+              requests: [],
+              queue: (queue) =>
+                WorkQueue.of({
+                  ...queue,
+                  enqueue: (...args) =>
+                    attempts++ === 0
+                      ? Effect.fail(new QueueError({ operation: 'enqueue', cause: 'disk full' }))
+                      : queue.enqueue(...args),
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  });
+
+  it.each(['assign', 'review_requested'])(
+    'requires a new %s event after reopening even after cursor pruning',
+    async (reason) => {
+      const stamp = '2026-08-21T10:00:00Z';
+      const request = {
+        id: 1,
+        created_at: stamp,
+        actor: issue.user,
+        ...(reason === 'assign'
+          ? { event: 'assigned', assignee: { login: 'adiutriel' } }
+          : {
+              event: 'review_requested',
+              review_requester: issue.user,
+              requested_reviewer: { login: 'adiutriel' },
+            }),
+      };
+      const events: unknown[] = [request, { id: 2, event: 'closed', created_at: stamp }];
+      let state = 'closed';
+      const thread = JSON.parse(body);
+      const notification = JSON.stringify({
+        ...thread,
+        reason,
+        last_read_at: '2026-08-21T09:00:00Z',
+        subject: { ...thread.subject, type: reason === 'assign' ? 'Issue' : 'PullRequest' },
+      });
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const queue = yield* WorkQueue;
+            const worker = yield* DeliveryWorker;
+            const deliver = (id: string) =>
+              Effect.gen(function* () {
+                yield* queue.receiveDelivery({
+                  id,
+                  event: 'notification',
+                  source: 'notification',
+                  body: notification,
+                });
+                yield* worker.runOnce;
+                expect(yield* queue.notificationCursor('14567')).toBe(Date.parse(stamp));
+                return (yield* queue.inspectDelivery(id))?.decision;
+              });
+            expect(yield* deliver('closed')).toMatchObject({
+              decision: 'ignored',
+              notes: ['subject_closed'],
+            });
+            state = 'open';
+            events.push({ id: 3, event: 'reopened', created_at: stamp });
+            expect(yield* deliver('reopened')).toEqual({
+              decision: 'ignored',
+              reason: 'no_trigger',
+            });
+            const now = yield* Clock.currentTimeMillis;
+            yield* queue.maintenance(0, now + 1, now + 1);
+            expect(yield* queue.notificationCursor('14567')).toBeUndefined();
+            expect(yield* deliver('pruned')).toEqual({ decision: 'ignored', reason: 'no_trigger' });
+            events.push({ ...request, id: 4 });
+            expect(yield* deliver('fresh')).toEqual({ decision: 'queued', jobId: 1 });
+            expect((yield* queue.job(1))?.work.context).toEqual({
+              kind: reason === 'assign' ? 'assigned' : 'review_requested',
+              id: 4,
+              number: 17,
+            });
+            expect(yield* deliver('repeat')).toEqual({ decision: 'duplicate', jobId: 1 });
+            expect(yield* queue.listJobs(10)).toHaveLength(1);
+          }).pipe(
+            Effect.provide(Logger.layer([])),
+            Effect.provide(
+              services(Effect.succeed({ login: 'adiutriel', tokenExpiresAt: undefined }), [], {
+                requests: [],
+                routes: () => [
+                  ['/issues/17/events', events],
+                  [
+                    '/issues/17/comments',
+                    [
+                      {
+                        ...comments[0],
+                        created_at: issue.created_at,
+                        updated_at: issue.created_at,
+                      },
+                    ],
+                  ],
+                  ['/pulls/17/comments', []],
+                  ['/pulls/17/reviews', []],
+                  ['/issues/17', { ...issue, state }],
+                ],
+              }),
+            ),
+          ),
+        ),
+      );
+    },
+  );
 
   // A reaction is a courtesy, the job is the product. A refused reaction must
   // not reach the delivery worker's error channel, where a non-`QueueError`

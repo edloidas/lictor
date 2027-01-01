@@ -201,6 +201,11 @@ for a person to finish, replying inside a thread, resolving one — and `merge`
 where the repository's policy allows it. `forcePush` and `deleteBranches` stay
 denied unless a specific repository asks for them.
 
+Reopening an issue or pull request leaves prior assignments and review
+requests inactive, including those made while closed. Remove and re-add
+the assignee or request review again after reopening. A trusted mention
+can still trigger a reply on a closed thread.
+
 Routing fields apply in increasing priority from `defaults.routing` through
 `defaults.bySender.<login>`, repository `routing`, then repository
 `bySender.<login>`. Use lowercase logins. These rules never grant trust.
