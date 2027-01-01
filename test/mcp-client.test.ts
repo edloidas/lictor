@@ -224,8 +224,11 @@ it.each(['temporary', 'worktree'] as const)(
             expect(command).toContain('--skip-git-repo-check');
             expect(command).toContain('project_root_markers=[]');
             expect(input).toContain('No repository checkout');
-            expect(readdirSync(cwd)).toEqual([]);
-            expect(env?.HOME).toBe(cwd);
+            expect(input).toContain('path relative to ./checkout');
+            expect(readdirSync(cwd).sort()).toEqual(['checkout', 'home']);
+            expect(readdirSync(join(cwd, 'checkout'))).toEqual([]);
+            expect(env?.HOME).toBe(join(cwd, 'home'));
+            expect(readdirSync(join(cwd, 'home'))).toEqual([]);
             expect(env?.GIT_CEILING_DIRECTORIES).toBe(dirname(cwd));
             const args = command.find((arg) => arg.startsWith('mcp_servers.lictor.args='));
             const [, socket] = JSON.parse(args?.slice(args.indexOf('=') + 1) ?? '[]');
@@ -249,7 +252,7 @@ it.each(['temporary', 'worktree'] as const)(
               comment,
             );
             expect((yield* call('create_issue')).error.message).toBe('CAPABILITY_DENIED');
-            writeFileSync(join(cwd, 'report.txt'), 'answer');
+            writeFileSync(join(cwd, 'checkout', 'report.txt'), 'answer');
             writeFileSync(
               command[command.indexOf('-o') + 1] ?? '',
               JSON.stringify({

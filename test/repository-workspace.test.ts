@@ -210,11 +210,11 @@ describe('RepositoryWorkspace', () => {
             ],
             { concurrency: 2 },
           );
-          expect(git(a.path, 'show', 'HEAD:report.md')).toBe('new');
-          expect(git(b.path, 'show', 'HEAD:report.md')).toBe('old');
+          expect(git(join(a.path, 'checkout'), 'show', 'HEAD:report.md')).toBe('new');
+          expect(git(join(b.path, 'checkout'), 'show', 'HEAD:report.md')).toBe('old');
           for (const [path, id] of [
-            [a.path, 10],
-            [b.path, 11],
+            [join(a.path, 'checkout'), 10],
+            [join(b.path, 'checkout'), 11],
           ] as const) {
             expect(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')).toBe(
               join(sessionPath(home, id), 'store', '.git'),
@@ -228,18 +228,18 @@ describe('RepositoryWorkspace', () => {
           const retained = join(`${sessionPath(home, 10)}.failed-1`, 'checkout');
           expect(git(retained, 'status', '--porcelain')).toBe('');
           const retry = yield* manager.acquire({ ...job, ref: 'older' }, policy('allowed'));
-          expect(git(retry.path, 'show', 'HEAD:report.md')).toBe('old');
+          expect(git(join(retry.path, 'checkout'), 'show', 'HEAD:report.md')).toBe('old');
           expect(git(retained, 'show', 'HEAD:report.md')).toBe('new');
           yield* manager.release(10, { retain: false });
           expect(existsSync(sessionPath(home, 10))).toBe(false);
-          expect(git(b.path, 'status', '--porcelain')).toBe('');
+          expect(git(join(b.path, 'checkout'), 'status', '--porcelain')).toBe('');
           yield* manager.release(11, { retain: false });
         }).pipe(Effect.provide(service(home, run, undefined, true))),
       );
     });
   });
 
-  it('clones a full session at sessions/job-<id>', async () => {
+  it('clones below the fresh session used as the launch directory', async () => {
     await withHome(async (home) => {
       const calls: ProcessRequest[] = [];
       const result = await Effect.runPromise(
@@ -252,12 +252,13 @@ describe('RepositoryWorkspace', () => {
       );
 
       expect(result.path).toBe(sessionPath(home, 10));
+      expect(readdirSync(join(result.path, 'home'))).toEqual([]);
       const clone = calls.find((call) => call.command.includes('clone'));
       expect(clone?.command).toEqual([
         'git',
         'clone',
         'https://github.com/edloidas/lictor.git',
-        sessionPath(home, 10),
+        join(result.path, 'checkout'),
       ]);
       // A full clone per job: no history surgery behind the agent's back.
       expect(calls.some((call) => call.command.includes('--depth'))).toBe(false);
@@ -425,7 +426,7 @@ describe('RepositoryWorkspace', () => {
 
       expect(existsSync(join(sessions(home), 'job-10.failed-1'))).toBe(true);
       expect(existsSync(join(sessions(home), 'job-10.failed-1', 'half-written.txt'))).toBe(true);
-      expect(existsSync(sessionPath(home, 10))).toBe(false);
+      expect(readdirSync(sessionPath(home, 10))).toEqual(['home']);
       expect(calls.some((call) => call.command.includes('clone'))).toBe(true);
     });
   });
@@ -918,7 +919,7 @@ describe('RepositoryWorkspace', () => {
         // Deleted by the under-floor prune, not renamed: a rename frees
         // nothing, which is what wedged the old ordering.
         expect(existsSync(join(sessions(home), 'job-10.failed-1'))).toBe(false);
-        expect(existsSync(sessionPath(home, 10))).toBe(false);
+        expect(readdirSync(sessionPath(home, 10))).toEqual(['home']);
         expect(calls.some((call) => call.command.includes('clone'))).toBe(true);
       });
     });
@@ -966,6 +967,9 @@ describe('RepositoryWorkspace', () => {
 });
 
 describe('RepositoryWorkspace.collectArtifacts', () => {
+  const checkoutPath = (home: string, ...parts: string[]) =>
+    join(sessionPath(home, 10), 'checkout', ...parts);
+
   const collect = (home: string, claimed: readonly string[]) =>
     Effect.runPromise(
       Effect.gen(function* () {
@@ -984,8 +988,8 @@ describe('RepositoryWorkspace.collectArtifacts', () => {
 
   it('reads a named file out of the session under its normalized path', async () => {
     await withHome(async (home) => {
-      mkdirSync(join(sessionPath(home, 10), 'out'), { recursive: true });
-      writeFileSync(join(sessionPath(home, 10), 'out', 'report.md'), '# findings');
+      mkdirSync(checkoutPath(home, 'out'), { recursive: true });
+      writeFileSync(checkoutPath(home, 'out', 'report.md'), '# findings');
 
       const collected = await collect(home, ['./out//report.md']);
 
@@ -1000,7 +1004,7 @@ describe('RepositoryWorkspace.collectArtifacts', () => {
 
   it('refuses a path that could leave the session, without touching the disk', async () => {
     await withHome(async (home) => {
-      mkdirSync(sessionPath(home, 10), { recursive: true });
+      mkdirSync(checkoutPath(home), { recursive: true });
       writeFileSync(join(home, 'secret'), 'daemon state');
 
       const collected = await collect(home, ['', '/etc/passwd', '../../secret', 'a/../b', 'x\0y']);
@@ -1012,9 +1016,18 @@ describe('RepositoryWorkspace.collectArtifacts', () => {
     });
   });
 
+  it('refuses artifacts after a job replaces the checkout with a symlink', async () => {
+    await withHome(async (home) => {
+      mkdirSync(sessionPath(home, 10), { recursive: true });
+      writeFileSync(join(home, 'secret'), 'daemon state');
+      symlinkSync(home, checkoutPath(home));
+      expect((await collect(home, ['secret']))[0]?.state).toBe('rejected');
+    });
+  });
+
   it('refuses a symlink at the leaf and anywhere above it', async () => {
     await withHome(async (home) => {
-      const session = sessionPath(home, 10);
+      const session = checkoutPath(home);
       mkdirSync(join(session, 'real'), { recursive: true });
       writeFileSync(join(home, 'secret'), 'daemon state');
       writeFileSync(join(session, 'real', 'inside.md'), 'fine');
@@ -1033,7 +1046,7 @@ describe('RepositoryWorkspace.collectArtifacts', () => {
 
   it('refuses a FIFO and a directory instead of reading them', async () => {
     await withHome(async (home) => {
-      const session = sessionPath(home, 10);
+      const session = checkoutPath(home);
       mkdirSync(join(session, 'dir'), { recursive: true });
       expect(Bun.spawnSync(['mkfifo', join(session, 'pipe')]).exitCode).toBe(0);
 
@@ -1048,8 +1061,8 @@ describe('RepositoryWorkspace.collectArtifacts', () => {
 
   it('records a missing file, and one under a file, as missing', async () => {
     await withHome(async (home) => {
-      mkdirSync(sessionPath(home, 10), { recursive: true });
-      writeFileSync(join(sessionPath(home, 10), 'plain'), 'x');
+      mkdirSync(checkoutPath(home), { recursive: true });
+      writeFileSync(checkoutPath(home, 'plain'), 'x');
 
       const collected = await collect(home, ['absent.md', 'plain/child.md']);
 
@@ -1062,8 +1075,8 @@ describe('RepositoryWorkspace.collectArtifacts', () => {
 
   it('refuses a file over the per-file limit and records its size', async () => {
     await withHome(async (home) => {
-      mkdirSync(sessionPath(home, 10), { recursive: true });
-      writeFileSync(join(sessionPath(home, 10), 'big.log'), Buffer.alloc(256 * 1024 + 1));
+      mkdirSync(checkoutPath(home), { recursive: true });
+      writeFileSync(checkoutPath(home, 'big.log'), Buffer.alloc(256 * 1024 + 1));
 
       const [artifact] = await collect(home, ['big.log']);
 
@@ -1078,10 +1091,10 @@ describe('RepositoryWorkspace.collectArtifacts', () => {
 
   it('keeps files in claim order until the total budget runs out', async () => {
     await withHome(async (home) => {
-      mkdirSync(sessionPath(home, 10), { recursive: true });
+      mkdirSync(checkoutPath(home), { recursive: true });
       const names = ['a', 'b', 'c', 'd', 'e'];
       for (const name of names) {
-        writeFileSync(join(sessionPath(home, 10), name), Buffer.alloc(256 * 1024));
+        writeFileSync(checkoutPath(home, name), Buffer.alloc(256 * 1024));
       }
 
       const collected = await collect(home, names);
@@ -1104,8 +1117,8 @@ describe('RepositoryWorkspace.collectArtifacts', () => {
 
   it('reads a path named twice once', async () => {
     await withHome(async (home) => {
-      mkdirSync(sessionPath(home, 10), { recursive: true });
-      writeFileSync(join(sessionPath(home, 10), 'report.md'), 'x');
+      mkdirSync(checkoutPath(home), { recursive: true });
+      writeFileSync(checkoutPath(home, 'report.md'), 'x');
 
       const collected = await collect(home, ['report.md', './report.md']);
 

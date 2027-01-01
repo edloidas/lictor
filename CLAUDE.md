@@ -161,8 +161,8 @@ indistinguishable from a revoked token.
   configuration; a dangling symlink or an oversized file is logged, never fatal
 - `skills/` is the daemon's own procedure, installed over `<CODEX_HOME>/skills/<name>`
   at every start and inlined into the prompt of the jobs it serves — never named for
-  the agent to look up. `HOME` is the workspace, so Codex also lists skills from the
-  checkout's `.agents/skills`, and a pull request can ship one under the same name.
+  the agent to look up. Launch Codex at the fresh session root with a separate
+  `HOME`. Launching from `checkout/` lets a PR supply instructions or skills.
   Never move it under `.agents/`, where lictor's own sessions and reviews would load it
 - **Provide bare `Service.layer` in tests.** Only `src/main.ts` wires
   `FetchHttpClient.layer`. Supply stub clients explicitly so a test can never
