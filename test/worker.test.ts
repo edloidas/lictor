@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'bun:test';
-import { Effect, Layer, Logger, type LogLevel, Redacted, References } from 'effect';
+import { describe, expect, it, spyOn } from 'bun:test';
+import { Effect, Fiber, Layer, Logger, type LogLevel, Redacted, References } from 'effect';
 import { TestClock } from 'effect/testing';
 import { LictorConfig, stateDirOf } from '../src/config.ts';
 import { ControlPlane } from '../src/control/control-plane.ts';
@@ -7,7 +7,7 @@ import { AgentExecutor, ExecutorError } from '../src/executor/agent-executor.ts'
 import { CredentialHealth } from '../src/github/credential-health.ts';
 import type { Grant } from '../src/github/grant.ts';
 import { type Capabilities, Policy, type RepositoryPolicy } from '../src/policy.ts';
-import { WorkQueue } from '../src/queue/work-queue.ts';
+import { QueueError, WorkQueue } from '../src/queue/work-queue.ts';
 import type { WorkItem } from '../src/work-item.ts';
 import { Worker } from '../src/worker.ts';
 import { RepositoryWorkspace, WorkspaceError } from '../src/workspace/repository-workspace.ts';
@@ -628,6 +628,100 @@ describe('Worker.runOnce grants', () => {
     expect(result.seen[1]?.mintedAt).toBe(result.seen[0]?.mintedAt as number);
     expect(result.seen[2]?.mintedAt).toBe(result.seen[0]?.mintedAt as number);
     expect(result.stored?.mintedAt).toBe(result.seen[0]?.mintedAt as number);
+  });
+});
+
+describe('Worker.run', () => {
+  it('renews a long job past its first lease and stops executing when another worker takes over', async () => {
+    let interrupted = false;
+    await run(
+      Effect.gen(function* () {
+        const queue = yield* WorkQueue;
+        const { jobId } = yield* queue.enqueue(work);
+        const worker = yield* Worker;
+        const loop = yield* Effect.forkChild(worker.run);
+        yield* TestClock.adjust(0);
+        const first = (yield* queue.job(jobId))?.leaseExpiresAt;
+        if (first === undefined) throw new Error('Expected a running job');
+        yield* TestClock.setTime(first + 1);
+        expect(yield* queue.recoverStale(first + 1)).toBe(0);
+        expect(yield* queue.claimFor('other')).toBeUndefined();
+        expect(interrupted).toBe(false);
+
+        const renewed = (yield* queue.job(jobId))?.leaseExpiresAt;
+        if (renewed === undefined) throw new Error('Expected a renewed lease');
+        expect(yield* queue.recoverStale(renewed + 1)).toBe(1);
+        yield* queue.claimFor('other');
+        yield* TestClock.adjust('1 second');
+        expect(interrupted).toBe(true);
+        expect(yield* queue.job(jobId)).toMatchObject({
+          status: 'running',
+          attempts: 2,
+          workerId: 'other',
+        });
+        expect(yield* queue.outboxFor(jobId)).toEqual([]);
+        yield* Fiber.interrupt(loop);
+      }).pipe(Effect.provide(TestClock.layer())),
+      () =>
+        Effect.onInterrupt(Effect.never, () =>
+          Effect.sync(() => {
+            interrupted = true;
+          }),
+        ),
+    );
+  });
+
+  it('stops renewing the active lease when interrupted', async () => {
+    await run(
+      Effect.gen(function* () {
+        const queue = yield* WorkQueue;
+        const { jobId } = yield* queue.enqueue(work);
+        const worker = yield* Worker;
+        const loop = yield* Effect.forkChild(worker.run);
+        yield* TestClock.adjust('2 seconds');
+        const lease = (yield* queue.job(jobId))?.leaseExpiresAt;
+        if (lease === undefined) throw new Error('Expected a running job');
+        yield* Fiber.interrupt(loop);
+        yield* TestClock.adjust('2 seconds');
+        expect(yield* queue.recoverStale(lease + 1)).toBe(1);
+        expect(yield* queue.outboxFor(jobId)).toEqual([]);
+      }).pipe(Effect.provide(TestClock.layer())),
+      () => Effect.never,
+    );
+  });
+
+  it('waits a poll interval after a failed claim and an empty poll, then stops on interruption', async () => {
+    const interval = config().workerPollMs;
+    await run(
+      Effect.gen(function* () {
+        const queue = yield* WorkQueue;
+        const { jobId } = yield* queue.enqueue(work);
+        const worker = yield* Worker;
+        const claim = queue.claimFor;
+        using polls = spyOn(queue, 'claimFor')
+          .mockImplementationOnce(() =>
+            Effect.fail(new QueueError({ operation: 'claim', cause: 'test' })),
+          )
+          .mockImplementationOnce(claim)
+          .mockImplementationOnce(claim)
+          .mockImplementationOnce(claim)
+          // Bound the loop even if a regression removes the idle delay.
+          .mockImplementation(() => Effect.never);
+        const loop = yield* Effect.forkChild(worker.run);
+        yield* TestClock.adjust(interval - 1);
+        expect(polls).toHaveBeenCalledTimes(1);
+        yield* TestClock.adjust(1);
+        expect(yield* queue.job(jobId)).toMatchObject({ status: 'completed', attempts: 1 });
+        yield* TestClock.adjust(interval - 1);
+        expect(polls).toHaveBeenCalledTimes(3);
+        yield* TestClock.adjust(1);
+        expect(polls).toHaveBeenCalledTimes(4);
+        yield* Fiber.interrupt(loop);
+        yield* TestClock.adjust(interval * 2);
+        expect(polls).toHaveBeenCalledTimes(4);
+      }).pipe(Effect.provide(TestClock.layer())),
+      () => Effect.succeed({ status: 'completed', summary: 'done' }),
+    );
   });
 });
 
