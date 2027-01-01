@@ -169,7 +169,7 @@ const recordingListener = (calls: OpenCall[]) =>
   });
 
 const runWith = <A, E>(
-  effect: Effect.Effect<A, E, AgentExecutor>,
+  effect: Effect.Effect<A, E, AgentExecutor | WorkQueue>,
   runner: typeof ProcessRunner.Service,
   executor: 'codex' | 'disabled' = 'codex',
   databasePath = tempStatePath(),
@@ -1205,6 +1205,59 @@ echo '${completedResult}' > "$2"
     expect(observed?.input).toContain(
       '{"attempt":1,"tool":"create_comment","number":17,"state":"landed","receipt":{"id":5}}',
     );
+  });
+
+  it('includes only the complete answer linked to the resumed job under a read grant', async () => {
+    const databasePath = tempStatePath();
+    const answerUrl = `${work.subject.url}#issuecomment-105`;
+    const answer = {
+      source: { kind: 'issue_comment', id: 105 } as const,
+      poster: 'edloidas',
+      text: 'answer\n"untrusted"',
+      clipped: false,
+      url: answerUrl,
+      revision: '2026-08-21T10:00:00Z',
+      observedAt: Date.now(),
+    };
+    const inputs: string[] = [];
+    await runWith(
+      Effect.gen(function* () {
+        const queue = yield* WorkQueue;
+        const agent = yield* AgentExecutor;
+        const run = (job: number, read = true) =>
+          agent.execute(
+            { ...work, answerUrl },
+            '/tmp/lictor-workspace',
+            1000,
+            job,
+            2,
+            'worker-1',
+            grant({ read }),
+          );
+        yield* queue.rememberMessages(work.repository, 17, [answer], 7);
+        yield* queue.rememberMessages(
+          work.repository,
+          17,
+          [{ ...answer, text: 'partial', clipped: true }],
+          8,
+        );
+        yield* run(7);
+        yield* run(7, false);
+        yield* run(8);
+        yield* run(9);
+        yield* queue.rememberMessages(work.repository, 17, [{ ...answer, text: 'edited' }], 7);
+        yield* run(7);
+      }),
+      writingRunner(completedResult, (request) => inputs.push(request.input)),
+      'codex',
+      databasePath,
+    );
+    expect(inputs).toHaveLength(5);
+    expect(metadataOf(inputs[0] ?? '')).toMatchObject({ answerUrl, answerText: answer.text });
+    for (const prompt of inputs.slice(1)) {
+      expect(metadataOf(prompt)).not.toHaveProperty('answerText');
+      expect(prompt).toContain('exactly matches `answerUrl`');
+    }
   });
 
   it('withholds needs_input and prose from a job whose subject already waits on a question', async () => {

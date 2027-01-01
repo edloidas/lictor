@@ -1859,6 +1859,16 @@ const makeWorkQueue = Effect.gen(function* () {
     );
   const history = (filter: typeof HistoryFilter.Type) =>
     attempt('search history', () => search(database, filter));
+
+  const recordedAnswer = (job: number, repository: string, number: number, url: string) =>
+    attempt('read recorded answer', () => {
+      const matches = database
+        .query<{ text: string; clipped: number }, [number, string, number, string]>(
+          'SELECT text, clipped FROM messages WHERE job = ? AND repository = ? AND number = ? AND url = ? LIMIT 2',
+        )
+        .all(job, repository.toLowerCase(), number, url);
+      return matches.length === 1 && matches[0]?.clipped === 0 ? matches[0].text : undefined;
+    });
   const enqueue = (
     input: WorkItem,
     maxDepth = 10_000,
@@ -3610,6 +3620,7 @@ const makeWorkQueue = Effect.gen(function* () {
         return { items, nextCursor: items.at(-1)?.id ?? after, recent };
       }),
     rememberMessages,
+    recordedAnswer,
     enqueue,
     claim,
     claimFor,
